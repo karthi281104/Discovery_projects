@@ -717,19 +717,42 @@ class DiscoveryService:
     ) -> dict[str, Any]:
         from app.discovery.fetcher import fetch_url_content
         from app.discovery.search import AutonomousSearchEngine
-        from app.discovery.validator import extract_with_ollama
+        from app.discovery.validator import extract_with_ollama, validate_candidate
 
         started_at = datetime.now(timezone.utc)
         target_cats = categories or ["Hackathon", "Symposium"]
         target_langs = languages or ["en", "ta"]
 
-        queries = [f"{cat} {region} 2026" for cat in target_cats]
+        from app.discovery.search import generate_autonomous_queries
+
+        # Use the sophisticated query combinator instead of simple "{cat} {region} 2026" strings
+        all_query_specs = generate_autonomous_queries(max_queries=60)
+        # Filter by requested languages; also filter by categories if provided
+        cat_set = {c.lower() for c in target_cats} if target_cats else set()
+        filtered_specs = [
+            s for s in all_query_specs
+            if s.language in target_langs
+            and (not cat_set or any(c in (s.category or "").lower() for c in cat_set) or any(c in s.query_text.lower() for c in cat_set))
+        ]
+        if not filtered_specs:
+            filtered_specs = [s for s in all_query_specs if s.language in target_langs]
+        # Fallback to simple queries if combinator returned nothing
+        if not filtered_specs:
+            from app.discovery.search import QuerySpecification
+            filtered_specs = [
+                QuerySpecification(f"{cat} {region} 2026", language="en", category=cat, location_target=region)
+                for cat in target_cats
+            ]
+        # Limit queries for the interactive campaign request (max_pages is reused as a query cap)
+        max_q = max(len(target_cats) * 2, min(max_pages * 4, 20))
+        filtered_specs = filtered_specs[:max_q]
 
         queries_executed = 0
         search_results_collected = 0
         all_hits: list[dict[str, Any]] = []
 
-        for q in queries:
+        for spec in filtered_specs:
+            q = spec.query_text
             hits = await AutonomousSearchEngine.query_searxng(query=q)
             queries_executed += 1
             search_results_collected += len(hits)
@@ -749,9 +772,9 @@ class DiscoveryService:
             else:
                 exec_rec = SearchQueryExecution(
                     query_text=q,
-                    language=target_langs[0] if target_langs else "en",
-                    category=target_cats[0] if target_cats else "General",
-                    location_target=region,
+                    language=spec.language,
+                    category=spec.category or (target_cats[0] if target_cats else "General"),
+                    location_target=spec.location_target or region,
                     page_number=1,
                     results_count=len(hits),
                     new_urls_count=len(hits),
@@ -771,6 +794,7 @@ class DiscoveryService:
         candidates_requiring_review = 0
         duplicates_detected = 0
         events_updated = 0
+        source_failures = 0
 
         # Deduplicate hits by normalized canonical URL within this campaign run
         unique_hits: list[dict[str, Any]] = []
@@ -851,24 +875,21 @@ class DiscoveryService:
                 else:
                     disc_url.fetch_status = "failed"
                     pages_blocked_or_inaccessible += 1
+                    source_failures += 1
                     continue
 
                 clean_text_content = ""
                 try:
-                    import trafilatura
-                    clean_text_content = trafilatura.extract(html_text, include_links=True) or ""
+                    from bs4 import BeautifulSoup
+                    soup = BeautifulSoup(html_text, "html.parser")
+                    page_title = soup.title.string.strip() if soup.title and soup.title.string else ""
+                    for tag in soup(["script", "style", "nav", "footer", "noscript"]):
+                        tag.extract()
+                    clean_text_content = soup.get_text(separator="\n", strip=True)
+                    if page_title and page_title not in clean_text_content:
+                        clean_text_content = f"{page_title}\n{clean_text_content}"
                 except Exception:
-                    clean_text_content = ""
-
-                if not clean_text_content:
-                    try:
-                        from bs4 import BeautifulSoup
-                        soup = BeautifulSoup(html_text, "html.parser")
-                        for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
-                            tag.extract()
-                        clean_text_content = soup.get_text(separator=" ", strip=True)
-                    except Exception:
-                        clean_text_content = html_text[:3000]
+                    clean_text_content = html_text[:3000]
 
                 extraction = await extract_with_ollama(clean_text_content)
                 if not extraction:
@@ -939,13 +960,37 @@ class DiscoveryService:
                     else:
                         duplicates_detected += 1
                 else:
-                    confidence_score = 0.85
-                    outcome = "auto_published"
-                    initial_status = "published"
-                    initial_published = True
+                    # Run real validation scoring instead of hardcoded 0.85
+                    validation = validate_candidate(
+                        title=title,
+                        description=verbatim_quote,
+                        start_date=start_dt,
+                        end_date=end_dt,
+                        registration_url=reg_url,
+                        organizer_name=organizer,
+                        venue=venue_name,
+                        city=city,
+                        verbatim_evidence_quote=verbatim_quote,
+                        as_of=now_ts,
+                    )
+                    confidence_score = validation.confidence_score
+                    outcome = validation.validation_outcome
 
-                    valid_events += 1
-                    events_published += 1
+                    if validation.is_valid or outcome == "auto_published":
+                        initial_status = "published"
+                        initial_published = True
+                        valid_events += 1
+                        events_published += 1
+                    elif outcome == "needs_review":
+                        initial_status = "pending"
+                        initial_published = False
+                        valid_events += 1
+                        candidates_requiring_review += 1
+                    else:
+                        # rejected — still record but don't publish
+                        initial_status = "draft"
+                        initial_published = False
+                        # don't increment valid_events
 
                     content_hash = compute_event_content_hash(title, start_dt, city)
                     slug = generate_unique_event_slug(self.sync_db, title)
@@ -985,6 +1030,7 @@ class DiscoveryService:
                     await self._db_flush()
             except Exception as item_err:
                 logger.warning("Error processing candidate %s: %s", raw_url, item_err)
+                source_failures += 1
 
         await self._db_commit()
         duration = round((datetime.now(timezone.utc) - started_at).total_seconds(), 2)
@@ -1002,7 +1048,7 @@ class DiscoveryService:
             "candidates_requiring_review": candidates_requiring_review,
             "duplicates_detected": duplicates_detected,
             "events_updated": events_updated,
-            "source_failures": 0,
+            "source_failures": source_failures,
             "discovery_execution_duration": duration,
         }
 

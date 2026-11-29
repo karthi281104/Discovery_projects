@@ -104,14 +104,15 @@ class AutoConnector(BaseConnector):
             return None
 
         # Title
-        title_el = soup.find("title") or soup.find("h1")
+        title_el = soup.select_one("h1, h2, h3, title, .title")
         title = title_el.get_text().strip() if title_el else ""
         if not title:
             lines = [l.strip() for l in extracted_text.splitlines() if l.strip()]
             title = lines[0] if lines else "Untitled Event"
 
-        # Dates from text
-        start_date_str = extract_date_from_text(title) or extract_date_from_text(extracted_text)
+        # Dates from <time> tag or text
+        time_tag = soup.find("time")
+        start_date_str = (time_tag.get("datetime") or time_tag.get_text(strip=True)) if time_tag else (extract_date_from_text(title) or extract_date_from_text(extracted_text))
 
         # Registration link from buttons / anchor tags
         reg_url = None
