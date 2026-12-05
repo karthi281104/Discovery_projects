@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, Uuid, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, Uuid, false, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -147,8 +147,8 @@ class DiscoverySource(Base):
 
     extraction_method: Mapped[str | None] = mapped_column(String(40), default="html", server_default="html", nullable=True)
     reliability_score: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0")
-    robots_allowed: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
-    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", index=True)
+    robots_allowed: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), index=True)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -306,9 +306,9 @@ class VerifiedOrganizer(Base):
     normalized_name: Mapped[str] = mapped_column(String(220), index=True, nullable=False)
     domain: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
     category: Mapped[str] = mapped_column(String(80), default="institution", server_default="institution")
-    is_tamil_nadu: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    is_tamil_nadu: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     trust_score: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0")
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

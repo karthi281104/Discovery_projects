@@ -26,9 +26,9 @@ def upgrade() -> None:
         if "reliability_score" not in ds_cols:
             batch_op.add_column(sa.Column("reliability_score", sa.Float(), server_default="1.0", nullable=False))
         if "robots_allowed" not in ds_cols:
-            batch_op.add_column(sa.Column("robots_allowed", sa.Boolean(), server_default=sa.text("1"), nullable=False))
+            batch_op.add_column(sa.Column("robots_allowed", sa.Boolean(), server_default=sa.true(), nullable=False))
         if "is_archived" not in ds_cols:
-            batch_op.add_column(sa.Column("is_archived", sa.Boolean(), server_default=sa.text("0"), nullable=False))
+            batch_op.add_column(sa.Column("is_archived", sa.Boolean(), server_default=sa.false(), nullable=False))
             batch_op.create_index("ix_discovery_sources_is_archived", ["is_archived"], unique=False)
         if "archived_at" not in ds_cols:
             batch_op.add_column(sa.Column("archived_at", sa.DateTime(timezone=True), nullable=True))
