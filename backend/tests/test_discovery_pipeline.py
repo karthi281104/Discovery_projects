@@ -155,8 +155,8 @@ def test_expire_past_events(db_session):
         organizer_name="Old Organizer",
         status="published",
         is_published=True,
-        category_id=cat.id if cat else 1,
-        location_id=loc.id if loc else 1,
+        category_id=cat.id if cat else None,
+        location_id=loc.id if loc else None,
     )
     db_session.add(past_event)
     db_session.commit()
