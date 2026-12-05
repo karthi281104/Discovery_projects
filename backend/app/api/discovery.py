@@ -374,26 +374,33 @@ def discovery_metrics(
 
 @router.get("/candidates", response_model=list[DiscoveryCandidateRead])
 def get_recent_candidate_exceptions(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     _: AdminUser = Depends(auth),
 ):
-    """Retrieves recent candidate exceptions from runs with validation failures."""
+    """Retrieves deduplicated recent candidate exceptions from runs with validation failures."""
     runs = db.scalars(
         select(DiscoveryRun)
         .where(DiscoveryRun.validation_failures > 0)
         .order_by(desc(DiscoveryRun.started_at))
-        .limit(10)
+        .limit(50)
     ).all()
 
     candidates: list[DiscoveryCandidateRead] = []
+    seen_keys: set[tuple[str, str]] = set()
     for r in runs:
         exceptions = (r.metrics or {}).get("validation_exceptions", [])
         for exc in exceptions:
+            title = exc.get("title", "Unknown")
+            url = exc.get("url", "")
+            dedup_key = (title, url)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
             candidates.append(
                 DiscoveryCandidateRead(
-                    title=exc.get("title", "Unknown"),
-                    source_url=exc.get("url", ""),
+                    title=title,
+                    source_url=url,
                     source_name=r.source.name if r.source else None,
                     validation_status="invalid",
                     rejection_reasons=exc.get("reasons", []),
@@ -443,14 +450,15 @@ def get_review_queue(
     db: Session = Depends(get_db),
     _: AdminUser = Depends(auth),
 ):
-    """Retrieves discovered events awaiting manual review."""
+    """Retrieves discovered events awaiting manual review (excludes published/rejected/cancelled/expired)."""
     events = db.scalars(
         select(Event)
         .where(
+            Event.status.in_(["pending", "draft"]),
             or_(
                 Event.validation_outcome == "needs_review",
                 Event.status == "pending",
-            )
+            ),
         )
         .order_by(desc(Event.created_at))
         .limit(limit)
@@ -501,3 +509,16 @@ def run_lifecycle_reconciliation(
 ) -> dict[str, Any]:
     """Generates a dry-run or applied reconciliation report for event lifecycles."""
     return reconcile_event_lifecycle(db, dry_run=dry_run, preserve_manual_cancellations=True)
+
+
+@router.get("/queue-stats")
+def get_url_queue_stats(
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(auth),
+) -> dict[str, int]:
+    """Returns persistent DiscoveredUrl queue counts by fetch_status."""
+    from app.models import DiscoveredUrl
+    pending = db.scalar(select(func.count(DiscoveredUrl.id)).where(DiscoveredUrl.fetch_status == "pending")) or 0
+    fetched = db.scalar(select(func.count(DiscoveredUrl.id)).where(DiscoveredUrl.fetch_status == "fetched")) or 0
+    failed = db.scalar(select(func.count(DiscoveredUrl.id)).where(DiscoveredUrl.fetch_status.in_(["failed", "blocked"]))) or 0
+    return {"pending": pending, "fetched": fetched, "failed": failed, "total": pending + fetched + failed}

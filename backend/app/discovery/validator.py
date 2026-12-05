@@ -1,5 +1,7 @@
 import logging
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -75,6 +77,10 @@ class ValidationResult:
     extracted_data: Optional[dict[str, Any]] = None
 
 
+_OLLAMA_UNAVAILABLE_UNTIL: dict[str, float] = {}
+_OLLAMA_CIRCUIT_COOLDOWN_SECONDS = 60.0
+
+
 async def extract_with_ollama(
     text_content: str,
     *,
@@ -85,12 +91,14 @@ async def extract_with_ollama(
     """
     Passes Trafilatura text to Ollama using Pydantic JSON schema format.
     Enforces zero hallucination: returns null if a detail is not explicitly in text.
+    Uses a short connect timeout and cooldown circuit breaker when Ollama is offline.
     """
     host = ollama_host or getattr(settings, "ollama_host", "http://localhost:11434")
+    in_docker = os.path.exists("/.dockerenv")
     hosts_to_try = [host]
-    if "ollama:11434" in host:
+    if "ollama:11434" in host and not in_docker:
         hosts_to_try.append("http://localhost:11434")
-    elif "localhost:11434" in host:
+    elif "localhost:11434" in host and in_docker:
         hosts_to_try.append("http://ollama:11434")
 
     prompt = (
@@ -101,23 +109,12 @@ async def extract_with_ollama(
         f"TEXT:\n{text_content[:4000]}"
     )
 
+    now_mono = time.monotonic()
     for current_host in hosts_to_try:
-        try:
-            # Check if ollama client package is available
-            import ollama
-            client = ollama.AsyncClient(host=current_host)
-            resp = await client.chat(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                format=OllamaEventExtraction.model_json_schema(),
-                options={"temperature": 0.0},
-            )
-            content = resp["message"]["content"]
-            return OllamaEventExtraction.model_validate_json(content)
-        except Exception as exc:
-            logger.debug("Ollama async client invocation unavailable on %s (%s); attempting HTTP REST call", current_host, exc)
+        if now_mono < _OLLAMA_UNAVAILABLE_UNTIL.get(current_host, 0.0):
+            continue
 
-        # HTTP Fallback
+        # Fast REST probe / chat with 2s connect timeout so offline Ollama fails immediately
         try:
             endpoint = f"{current_host.rstrip('/')}/api/chat"
             payload = {
@@ -127,17 +124,21 @@ async def extract_with_ollama(
                 "stream": False,
                 "options": {"temperature": 0.0},
             }
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=2.0)) as client:
                 resp = await client.post(endpoint, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
                 raw_content = data.get("message", {}).get("content", "{}")
+                _OLLAMA_UNAVAILABLE_UNTIL.pop(current_host, None)
                 return OllamaEventExtraction.model_validate_json(raw_content)
+        except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
+            _OLLAMA_UNAVAILABLE_UNTIL[current_host] = time.monotonic() + _OLLAMA_CIRCUIT_COOLDOWN_SECONDS
+            logger.debug("Ollama host %s unreachable (%s); cooling down %ss", current_host, exc, _OLLAMA_CIRCUIT_COOLDOWN_SECONDS)
+            continue
         except Exception as exc:
             logger.debug("Structured Ollama HTTP extraction failed on %s: %s", current_host, exc)
             continue
 
-    logger.warning("Structured Ollama extraction failed on all configured hosts")
     return None
 
 

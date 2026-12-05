@@ -72,12 +72,13 @@ class DomainRateLimiter:
 
     async def wait_for_domain(self, domain: str) -> None:
         async with self._lock:
-            now = asyncio.get_event_loop().time()
+            loop = asyncio.get_running_loop()
+            now = loop.time()
             last_time = self._last_request_time.get(domain, 0.0)
             elapsed = now - last_time
             if elapsed < self.min_interval:
                 await asyncio.sleep(self.min_interval - elapsed)
-            self._last_request_time[domain] = asyncio.get_event_loop().time()
+            self._last_request_time[domain] = loop.time()
 
 
 def validate_url_safety(url: str) -> str:
@@ -257,16 +258,16 @@ class SafeFetcher:
         if headers:
             merged_headers.update(headers)
 
-        while True:
-            # 1. SSRF validation of current URL
-            validate_url_safety(current_url)
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
+            while True:
+                # 1. SSRF validation of current URL
+                validate_url_safety(current_url)
 
-            # 2. Rate limit per domain
-            domain = urllib.parse.urlparse(current_url).netloc
-            await self.rate_limiter.wait_for_domain(domain)
+                # 2. Rate limit per domain
+                domain = urllib.parse.urlparse(current_url).netloc
+                await self.rate_limiter.wait_for_domain(domain)
 
-            # 3. Request without auto-following redirects so we can revalidate each destination
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
+                # 3. Request without auto-following redirects so we can revalidate each destination
                 response = await client.get(current_url, headers=merged_headers)
 
                 # Check redirect
@@ -283,10 +284,14 @@ class SafeFetcher:
 
                 # 4. Enforce max response size
                 content_length = response.headers.get("content-length")
-                if content_length and int(content_length) > max_bytes:
-                    raise ResponseSizeLimitError(
-                        f"Response Content-Length {content_length} exceeds limit of {max_bytes} bytes"
-                    )
+                if content_length:
+                    try:
+                        if int(content_length) > max_bytes:
+                            raise ResponseSizeLimitError(
+                                f"Response Content-Length {content_length} exceeds limit of {max_bytes} bytes"
+                            )
+                    except ValueError:
+                        pass
 
                 if len(response.content) > max_bytes:
                     raise ResponseSizeLimitError(

@@ -55,6 +55,7 @@ def test_detect_district_and_city():
 
 
 def test_validate_candidate_valid():
+    as_of = datetime(2026, 11, 15, 10, 0, tzinfo=timezone.utc)
     start_date = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
     result = validate_candidate(
         title="Tamil Nadu AI & Cloud Summit 2026",
@@ -65,6 +66,7 @@ def test_validate_candidate_valid():
         organizer_name="Tamil Nadu Cloud Developers",
         venue="Chennai Trade Centre",
         city="Chennai",
+        as_of=as_of,
     )
     assert result.is_valid is True
     assert result.confidence_score >= 0.70
@@ -100,6 +102,7 @@ def test_validate_candidate_rejects_missing_date():
 
 
 def test_validation_decision_thresholds():
+    as_of = datetime(2026, 11, 15, 10, 0, tzinfo=timezone.utc)
     start_date = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
 
     # 1. auto_published (score >= 0.80)
@@ -112,6 +115,7 @@ def test_validation_decision_thresholds():
         organizer_name="Anna University College of Engineering",
         venue="Guindy Campus",
         city="Chennai",
+        as_of=as_of,
     )
     assert res_high.validation_outcome == "auto_published"
     assert res_high.confidence_score >= 0.80
@@ -128,6 +132,7 @@ def test_validation_decision_thresholds():
         venue=None,
         city=None,
         mode="offline",
+        as_of=as_of,
     )
     assert res_med.validation_outcome == "needs_review"
     assert 0.45 <= res_med.confidence_score < 0.80

@@ -235,11 +235,45 @@ class EventUpdate(BaseModel):
         return self
 
 
-class EventRead(EventBase):
+class EventRead(BaseModel):
+    """Permissive response schema for stored events (including pending/review records)."""
     model_config = ConfigDict(from_attributes=True)
     id: int
+    title: str
+    slug: str
+    short_description: str | None = None
+    description: str = ""
+    organizer_name: str
+    organizer_website: str | None = None
+    category_id: int | None = None
     category: CategoryRead | None = None
+    location_id: int | None = None
     location: LocationRead | None = None
+    event_type: str = "other"
+    mode: str = "offline"
+    start_date: datetime
+    end_date: datetime | None = None
+    registration_deadline: datetime | None = None
+    registration_url: str
+    official_website: str | None = None
+    state: str = "Tamil Nadu"
+    district: str | None = None
+    city: str | None = None
+    venue: str | None = None
+    eligibility: str | None = None
+    participation_fee: float | None = None
+    currency: str = "INR"
+    banner_url: str | None = None
+    contact_email: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    status: str = "draft"
+    is_published: bool = False
+    is_featured: bool = False
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    organizer: str | None = None
+    ticket_url: str | None = None
+    image_url: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -271,6 +305,19 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+class BulkEventActionRequest(BaseModel):
+    event_ids: list[int] = Field(min_length=1, max_length=200)
+    action: Literal["publish", "reject", "draft", "cancel", "feature", "unfeature", "delete", "assign_category"]
+    category_id: int | None = None
+
+
+class BulkEventActionResponse(BaseModel):
+    action: str
+    requested: int
+    succeeded: int
+    failed: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AdminMetrics(BaseModel):

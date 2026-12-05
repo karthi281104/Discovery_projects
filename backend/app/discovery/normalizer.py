@@ -143,9 +143,11 @@ def parse_date_with_metadata(
 
     raw = str(date_str).strip()
     is_date_only = _is_date_only_string(raw)
+    # Use dayfirst=True for numeric DD/MM/YYYY or DD-MM-YYYY (not ISO YYYY-MM-DD)
+    use_dayfirst = bool(re.match(r"^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", raw))
 
     try:
-        dt = date_parser.parse(raw)
+        dt = date_parser.parse(raw, dayfirst=use_dayfirst)
     except Exception:
         # Try custom common Indian formats: e.g. "13th & 14th November 2026" or "13 Nov 2026"
         clean_raw = re.sub(r"(\d+)(st|nd|rd|th)", r"\1", raw, flags=re.IGNORECASE)
@@ -160,7 +162,7 @@ def parse_date_with_metadata(
                 return None, False
         else:
             try:
-                dt = date_parser.parse(clean_raw)
+                dt = date_parser.parse(clean_raw, dayfirst=use_dayfirst)
             except Exception:
                 return None, False
 

@@ -34,6 +34,7 @@ class DiscoveryWorker:
         self.running = False
         self._active_sources: Set[int] = set()
         self._lock = asyncio.Lock()
+        self._shutdown_event = asyncio.Event()
         self.semaphore = asyncio.Semaphore(settings.discovery_max_concurrent_sources)
         self.fetcher = SafeFetcher(
             user_agent=settings.discovery_user_agent,
@@ -95,16 +96,21 @@ class DiscoveryWorker:
                 logger.debug("Discovery disabled in settings; crawled 0 sources")
                 return 0
 
-            if settings.discovery_search_enabled and settings.discovery_search_url:
+            if settings.discovery_search_enabled and (
+                settings.discovery_search_url or settings.searxng_url or settings.searxng_base_url
+            ):
                 latest_campaign = db.scalar(
                     select(SearchCampaign)
                     .order_by(SearchCampaign.started_at.desc())
                     .limit(1)
                 )
+                completed_at = latest_campaign.completed_at if latest_campaign else None
+                if completed_at is not None and completed_at.tzinfo is None:
+                    completed_at = completed_at.replace(tzinfo=timezone.utc)
                 campaign_due = (
                     latest_campaign is None
-                    or latest_campaign.completed_at is None
-                    or (now - latest_campaign.completed_at).total_seconds()
+                    or completed_at is None
+                    or (now - completed_at).total_seconds()
                     >= settings.discovery_search_interval_minutes * 60
                 )
                 if campaign_due:
@@ -162,18 +168,20 @@ class DiscoveryWorker:
                 logger.info("One-off run completed. Worker exiting.")
                 break
 
-            # Sleep in 1-second increments to honor graceful shutdown immediately
+            # Sleep for the full interval, but wake immediately on shutdown
             interval_secs = max(10, settings.discovery_interval_minutes * 60)
-            for _ in range(interval_secs):
-                if not self.running:
-                    break
-                await asyncio.sleep(1)
+            try:
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=interval_secs)
+            except asyncio.TimeoutError:
+                pass  # Normal interval elapsed, continue loop
+            self._shutdown_event.clear()
 
         logger.info("Discovery Worker stopped cleanly.")
 
     def stop(self) -> None:
         logger.info("Shutdown signal received. Stopping worker...")
         self.running = False
+        self._shutdown_event.set()
 
 
 def main():

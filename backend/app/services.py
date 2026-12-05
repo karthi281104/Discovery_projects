@@ -57,7 +57,10 @@ def list_events(
     query = select(Event)
 
     if published_only:
-        query = query.where(Event.is_published.is_(True), Event.status == "published")
+        # An event is publicly visible if EITHER flag says published.
+        query = query.where(
+            or_(Event.is_published.is_(True), Event.status == "published")
+        )
     elif status_filter:
         query = query.where(Event.status == status_filter)
 
@@ -81,6 +84,7 @@ def list_events(
                 Event.description.ilike(search_pattern),
                 Event.short_description.ilike(search_pattern),
                 Event.organizer_name.ilike(search_pattern),
+                Event.city.ilike(search_pattern),
             )
         )
 
@@ -221,13 +225,23 @@ def update_event(db: Session, event_id: int, data: EventUpdate | EventCreate) ->
             validate_event_status_transition(event.status, target_status)
         if target_status == "published":
             values["is_published"] = True
+            if event.validation_outcome in ("needs_review", "rejected", None):
+                values["validation_outcome"] = "manually_published"
+            if event.verified_at is None:
+                values["verified_at"] = datetime.now(timezone.utc)
         else:
             values["is_published"] = False
+            if target_status == "rejected":
+                values["validation_outcome"] = "rejected"
     elif "is_published" in values:
         if values["is_published"]:
             if event.status != "published":
                 validate_event_status_transition(event.status, "published")
             values["status"] = "published"
+            if event.validation_outcome in ("needs_review", "rejected", None):
+                values["validation_outcome"] = "manually_published"
+            if event.verified_at is None:
+                values["verified_at"] = datetime.now(timezone.utc)
         elif event.status == "published":
             values["status"] = "draft"
 
@@ -298,12 +312,96 @@ def set_event_status(db: Session, event_id: int, status_name: str) -> Event:
     validate_event_status_transition(event.status, status_name)
     if status_name == "published":
         validate_publish_requirements(event)
+        if event.validation_outcome in ("needs_review", "rejected", None):
+            event.validation_outcome = "manually_published"
+        if event.verified_at is None:
+            event.verified_at = datetime.now(timezone.utc)
+        if event.category_id is None:
+            from app.discovery.service import _resolve_category
+            from app.discovery.normalizer import detect_event_type
+            etype = event.event_type if event.event_type and event.event_type != "other" else detect_event_type(event.title, event.description)
+            if etype != "other":
+                event.event_type = etype
+            cat_id = _resolve_category(db, etype, event.title, event.description)
+            if cat_id is not None:
+                event.category_id = cat_id
+    elif status_name == "rejected":
+        event.validation_outcome = "rejected"
 
     event.status = status_name
     event.is_published = status_name == "published"
     db.commit()
     db.refresh(event)
     return event
+
+
+def bulk_event_action(
+    db: Session,
+    event_ids: list[int],
+    action: str,
+    *,
+    category_id: int | None = None,
+) -> dict[str, Any]:
+    """Executes a bulk admin action across multiple event IDs, skipping/reporting failures safely."""
+    succeeded = 0
+    failed: list[dict[str, Any]] = []
+
+    for eid in event_ids:
+        try:
+            event = db.get(Event, eid)
+            if not event:
+                failed.append({"id": eid, "error": "Event not found"})
+                continue
+
+            if action == "publish":
+                set_event_status(db, eid, "published")
+            elif action == "reject":
+                set_event_status(db, eid, "rejected")
+            elif action == "draft":
+                set_event_status(db, eid, "draft")
+            elif action == "cancel":
+                set_event_status(db, eid, "cancelled")
+            elif action == "feature":
+                toggle_event_feature(db, eid, explicit_state=True)
+            elif action == "unfeature":
+                toggle_event_feature(db, eid, explicit_state=False)
+            elif action == "delete":
+                delete_event(db, eid)
+            elif action == "assign_category":
+                event.category_id = category_id
+                db.commit()
+            else:
+                failed.append({"id": eid, "error": f"Unsupported bulk action '{action}'"})
+                continue
+            succeeded += 1
+        except HTTPException as exc:
+            db.rollback()
+            failed.append({"id": eid, "error": exc.detail})
+        except Exception as exc:
+            db.rollback()
+            failed.append({"id": eid, "error": str(exc)})
+
+    return {"action": action, "requested": len(event_ids), "succeeded": succeeded, "failed": failed}
+
+
+def auto_categorize_events(db: Session) -> dict[str, int]:
+    """Assigns categories and event_types to uncategorized events using discovery rules."""
+    from app.discovery.normalizer import detect_event_type
+    from app.discovery.service import _resolve_category
+
+    uncategorized = db.scalars(select(Event).where(Event.category_id.is_(None))).all()
+    updated = 0
+    for ev in uncategorized:
+        etype = ev.event_type if ev.event_type and ev.event_type != "other" else detect_event_type(ev.title, ev.description)
+        cat_id = _resolve_category(db, etype, ev.title, ev.description)
+        if etype != ev.event_type and etype != "other":
+            ev.event_type = etype
+        if cat_id is not None:
+            ev.category_id = cat_id
+            updated += 1
+    if updated > 0:
+        db.commit()
+    return {"checked": len(uncategorized), "categorized": updated}
 
 
 def toggle_event_feature(db: Session, event_id: int, explicit_state: bool | None = None) -> Event:

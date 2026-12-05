@@ -14,6 +14,20 @@ from app.models import DiscoverySource
 logger = logging.getLogger(__name__)
 
 
+class _CachedFetcher:
+    """Reuses an already-fetched response for the primary URL to avoid duplicate HTTP requests."""
+
+    def __init__(self, primary_url: str, cached_response: Any, delegate: Any):
+        self.primary_url = primary_url
+        self.cached_response = cached_response
+        self.delegate = delegate
+
+    async def fetch(self, url: str, **kwargs: Any) -> Any:
+        if url == self.primary_url:
+            return self.cached_response
+        return await self.delegate.fetch(url, **kwargs)
+
+
 class AutoConnector(BaseConnector):
     """
     Structured dynamic extractor:
@@ -26,10 +40,11 @@ class AutoConnector(BaseConnector):
     async def extract_candidates(self, source: DiscoverySource, fetcher: Any) -> list[RawCandidate]:
         response = await fetcher.fetch(source.base_url)
         html_content = response.text
+        cached_fetcher = _CachedFetcher(source.base_url, response, fetcher)
         soup = BeautifulSoup(html_content, "html.parser")
 
         # 1. Check for Schema.org Event in JSON-LD
-        jsonld_scripts = soup.find_all("script", type="application/ld+json")
+        jsonld_scripts = soup.find_all("script", type=lambda t: t and "ld+json" in t.lower())
         has_schema_event = False
         for script in jsonld_scripts:
             try:
@@ -44,7 +59,7 @@ class AutoConnector(BaseConnector):
 
         if has_schema_event:
             logger.info("Found Schema.org Event on %s; routing to JsonLdConnector", source.base_url)
-            candidates = await JsonLdConnector().extract_candidates(source, fetcher)
+            candidates = await JsonLdConnector().extract_candidates(source, cached_fetcher)
             if candidates:
                 return candidates
 
@@ -64,9 +79,12 @@ class AutoConnector(BaseConnector):
                 region=source.region,
                 crawl_interval=source.crawl_interval,
             )
-            rss_candidates = await RSSConnector().extract_candidates(feed_source, fetcher)
-            if rss_candidates:
-                return rss_candidates
+            try:
+                rss_candidates = await RSSConnector().extract_candidates(feed_source, cached_fetcher)
+                if rss_candidates:
+                    return rss_candidates
+            except Exception as exc:
+                logger.debug("Alternate RSS feed %s failed: %s", feed_url, exc)
 
         # 3. Trafilatura clean content extraction fallback
         trafilatura_candidate = self._extract_with_trafilatura(source, html_content, soup)
@@ -75,7 +93,7 @@ class AutoConnector(BaseConnector):
             return [trafilatura_candidate]
 
         # 4. Standard semantic HTML fallback
-        return await HTMLConnector().extract_candidates(source, fetcher)
+        return await HTMLConnector().extract_candidates(source, cached_fetcher)
 
     def _extract_with_trafilatura(
         self,

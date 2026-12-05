@@ -124,6 +124,10 @@ class JsonLdConnector(BaseConnector):
                     banner_url = image_data[0]
                 elif isinstance(image_data, dict):
                     banner_url = image_data.get("url")
+                if banner_url:
+                    banner_url = urljoin(source.base_url, str(banner_url).strip())
+                    if not (banner_url.startswith("http://") or banner_url.startswith("https://")):
+                        banner_url = None
 
                 # Price / Offers
                 offers = item.get("offers")
@@ -145,6 +149,10 @@ class JsonLdConnector(BaseConnector):
                     currency = offers[0].get("priceCurrency") or "INR"
                     ticket_url = offers[0].get("url")
 
+                resolved_reg_url = urljoin(source.base_url, str(ticket_url).strip()) if ticket_url else event_url
+                if not (resolved_reg_url.startswith("http://") or resolved_reg_url.startswith("https://")):
+                    resolved_reg_url = event_url
+
                 description = item.get("description") or ""
 
                 candidates.append(
@@ -157,7 +165,7 @@ class JsonLdConnector(BaseConnector):
                         end_date_str=str(end_date_str) if end_date_str else None,
                         organizer=str(organizer_name).strip() if organizer_name else None,
                         organizer_website=str(organizer_url) if organizer_url else None,
-                        registration_url=ticket_url or event_url,
+                        registration_url=resolved_reg_url,
                         banner_url=banner_url,
                         mode=mode,
                         venue=venue,

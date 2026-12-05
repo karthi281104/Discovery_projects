@@ -3,6 +3,9 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { DiscoveryMonitor } from './DiscoveryMonitor'
 import {
   adminLogin,
+  autoCategorizeAdminEvents,
+  bulkAdminEventAction,
+  changeAdminEventStatus,
   createAdminCategory,
   createAdminEvent,
   createAdminLocation,
@@ -15,8 +18,12 @@ import {
   getAdminEvents,
   getAdminLocations,
   getAdminMetrics,
+  toggleAdminLocation,
+  updateAdminCategory,
   updateAdminEvent,
+  updateAdminLocation,
   updateEventAction,
+  verifyAdminLocation,
 } from './api'
 import type { AdminMetrics, Category, EventList, EventMode, EventStatus, EventType, Location } from './types'
 
@@ -82,23 +89,33 @@ export function AdminDashboard() {
   const [categories, setCategories] = useState<Category[]>([])
   const [locations, setLocations] = useState<Location[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
-  // Event filters
+  // Event filters & bulk selection
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
   const [modeFilter, setModeFilter] = useState('')
   const [page, setPage] = useState(1)
+  const [selectedEventIds, setSelectedEventIds] = useState<Array<number | string>>([])
+  const [bulkCategoryId, setBulkCategoryId] = useState('')
 
-  // New Category form state
+  // New / Edit Category form state
   const [newCatName, setNewCatName] = useState('')
   const [newCatDesc, setNewCatDesc] = useState('')
+  const [editingCatId, setEditingCatId] = useState<number | string | null>(null)
+  const [editCatName, setEditCatName] = useState('')
+  const [editCatDesc, setEditCatDesc] = useState('')
 
-  // New Location form state
+  // New / Edit Location form state
   const [newLocName, setNewLocName] = useState('')
   const [newLocCity, setNewLocCity] = useState('')
   const [newLocDistrict, setNewLocDistrict] = useState('')
+  const [editingLocId, setEditingLocId] = useState<number | string | null>(null)
+  const [editLocName, setEditLocName] = useState('')
+  const [editLocCity, setEditLocCity] = useState('')
+  const [editLocDistrict, setEditLocDistrict] = useState('')
 
   const token = localStorage.getItem('admin_token')
   if (!token) return <RedirectToLogin />
@@ -133,8 +150,155 @@ export function AdminDashboard() {
   }
 
   const handleAction = async (id: number | string, operation: 'publish' | 'reject' | 'feature' | 'unfeature') => {
+    setError(null)
+    setNotice(null)
     try {
       await updateEventAction(id, operation)
+      setNotice(`Event #${id} updated (${operation}).`)
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleStatusChange = async (id: number | string, nextStatus: string) => {
+    setError(null)
+    setNotice(null)
+    try {
+      await changeAdminEventStatus(id, nextStatus)
+      setNotice(`Event #${id} status changed to ${nextStatus}.`)
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const toggleSelectEvent = (id: number | string) => {
+    setSelectedEventIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const toggleSelectAllEvents = () => {
+    const pageIds = events?.items.map((e) => e.id) ?? []
+    if (pageIds.length > 0 && pageIds.every((id) => selectedEventIds.includes(id))) {
+      setSelectedEventIds((prev) => prev.filter((id) => !pageIds.includes(id)))
+    } else {
+      setSelectedEventIds(Array.from(new Set([...selectedEventIds, ...pageIds])))
+    }
+  }
+
+  const handleBulkAction = async (
+    action: 'publish' | 'reject' | 'draft' | 'feature' | 'unfeature' | 'delete' | 'assign_category',
+  ) => {
+    if (selectedEventIds.length === 0) return
+    if (action === 'delete' && !window.confirm(`Delete ${selectedEventIds.length} selected event(s)?`)) return
+    if (action === 'assign_category' && !bulkCategoryId) {
+      setError('Select a category first to assign.')
+      return
+    }
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await bulkAdminEventAction(
+        selectedEventIds,
+        action,
+        action === 'assign_category' ? Number(bulkCategoryId) : undefined,
+      )
+      setNotice(`Bulk ${action}: ${res.succeeded}/${res.requested} succeeded.`)
+      setSelectedEventIds([])
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleAutoCategorize = async () => {
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await autoCategorizeAdminEvents()
+      setNotice(`Auto-categorized ${res.categorized} of ${res.checked} uncategorized event(s).`)
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleExportCsv = () => {
+    const rows = events?.items ?? []
+    if (rows.length === 0) return
+    const headers = ['ID', 'Title', 'Status', 'Category', 'City', 'Mode', 'Start Date', 'Organizer', 'Registration URL']
+    const escape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const csv = [
+      headers.join(','),
+      ...rows.map((ev) =>
+        [
+          ev.id,
+          ev.title,
+          ev.status,
+          ev.category?.name || ev.event_type,
+          ev.city || 'Online',
+          ev.mode,
+          ev.start_date,
+          ev.organizer_name,
+          ev.registration_url,
+        ]
+          .map(escape)
+          .join(','),
+      ),
+    ].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `tamil-events-page-${page}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const handleSaveCategoryEdit = async (id: number | string) => {
+    if (!editCatName.trim()) return
+    setError(null)
+    try {
+      await updateAdminCategory(id, { name: editCatName.trim(), description: editCatDesc.trim() || undefined })
+      setEditingCatId(null)
+      setNotice('Category updated.')
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleSaveLocationEdit = async (id: number | string) => {
+    if (!editLocName.trim() || !editLocCity.trim()) return
+    setError(null)
+    try {
+      await updateAdminLocation(id, {
+        name: editLocName.trim(),
+        city: editLocCity.trim(),
+        district: editLocDistrict.trim() || undefined,
+      })
+      setEditingLocId(null)
+      setNotice('Location updated.')
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleVerifyLocation = async (id: number | string) => {
+    setError(null)
+    try {
+      await verifyAdminLocation(id)
+      loadData()
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+
+  const handleToggleLocationActive = async (id: number | string) => {
+    setError(null)
+    try {
+      await toggleAdminLocation(id)
       loadData()
     } catch (reason) {
       setError((reason as Error).message)
@@ -237,6 +401,12 @@ export function AdminDashboard() {
       </div>
 
       {error && <div className="error-state">{error}</div>}
+      {notice && (
+        <div style={{ background: '#1e3a2f', color: '#81c784', padding: '0.75rem 1rem', borderRadius: '6px', marginBottom: '1rem', border: '1px solid #2e7d32', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} style={{ background: 'none', border: 'none', color: '#81c784', cursor: 'pointer' }}>✕</button>
+        </div>
+      )}
 
       <div className="metric-grid">
         <div className="metric-card">
@@ -298,7 +468,7 @@ export function AdminDashboard() {
 
       {activeTab === 'events' && (
         <>
-          <div className="filters" style={{ marginBottom: '1.5rem' }}>
+          <div className="filters" style={{ marginBottom: '1rem' }}>
             <form onSubmit={handleSearchSubmit} style={{ display: 'flex', gap: '0.5rem', flex: 1 }}>
               <input
                 value={search}
@@ -331,11 +501,51 @@ export function AdminDashboard() {
               <option value="offline">Offline</option>
               <option value="hybrid">Hybrid</option>
             </select>
+            <button
+              type="button"
+              onClick={() => { setSearch(''); setStatusFilter(''); setCategoryFilter(''); setModeFilter(''); setPage(1) }}
+            >
+              Reset
+            </button>
+            <button type="button" onClick={handleAutoCategorize}>
+              Auto-Categorize
+            </button>
+            <button type="button" onClick={handleExportCsv}>
+              Export CSV
+            </button>
           </div>
+
+          {selectedEventIds.length > 0 && (
+            <div style={{ background: '#1c1c1e', padding: '0.75rem 1rem', borderRadius: '6px', marginBottom: '1rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', border: '1px solid #444' }}>
+              <strong>{selectedEventIds.length} selected:</strong>
+              <button onClick={() => handleBulkAction('publish')}>Publish Selected</button>
+              <button onClick={() => handleBulkAction('reject')}>Reject Selected</button>
+              <button onClick={() => handleBulkAction('draft')}>Move to Draft</button>
+              <button onClick={() => handleBulkAction('feature')}>Feature Selected</button>
+              <select value={bulkCategoryId} onChange={(e) => setBulkCategoryId(e.target.value)}>
+                <option value="">Assign category...</option>
+                {categories.map((cat) => (
+                  <option value={cat.id} key={cat.id}>{cat.name}</option>
+                ))}
+              </select>
+              <button onClick={() => handleBulkAction('assign_category')}>Apply Category</button>
+              <button onClick={() => handleBulkAction('delete')} style={{ color: '#ff6b6b' }}>Delete Selected</button>
+              <button onClick={() => setSelectedEventIds([])}>Clear</button>
+            </div>
+          )}
 
           <div className="admin-table">
             <div className="table-row table-head">
-              <span>Event</span>
+              <span>
+                <input
+                  type="checkbox"
+                  aria-label="Select all events"
+                  checked={Boolean(events?.items.length && events.items.every((e) => selectedEventIds.includes(e.id)))}
+                  onChange={toggleSelectAllEvents}
+                  style={{ marginRight: '0.5rem' }}
+                />
+                Event
+              </span>
               <span>Details</span>
               <span>Status</span>
               <span>Actions</span>
@@ -348,6 +558,13 @@ export function AdminDashboard() {
               events.items.map((event) => (
                 <div className="table-row" key={event.id}>
                   <span>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${event.title}`}
+                      checked={selectedEventIds.includes(event.id)}
+                      onChange={() => toggleSelectEvent(event.id)}
+                      style={{ marginRight: '0.5rem' }}
+                    />
                     <strong>{event.title}</strong>
                     <br />
                     <small>{event.organizer_name} • {event.city || 'Online'}</small>
@@ -365,11 +582,19 @@ export function AdminDashboard() {
                     <Link className="text-link" to={`/admin/events/${event.id}/edit`} style={{ marginRight: '0.5rem' }}>
                       Edit
                     </Link>
+                    {event.is_published && (
+                      <Link className="text-link" to={`/events/${event.slug}`} target="_blank" style={{ marginRight: '0.5rem' }}>
+                        View ↗
+                      </Link>
+                    )}
                     {event.status !== 'published' && (
                       <button onClick={() => handleAction(event.id, 'publish')}>Publish</button>
                     )}
                     {event.status !== 'rejected' && (
                       <button onClick={() => handleAction(event.id, 'reject')}>Reject</button>
+                    )}
+                    {event.status === 'published' && (
+                      <button onClick={() => handleStatusChange(event.id, 'draft')}>Unpublish</button>
                     )}
                     <button onClick={() => handleAction(event.id, event.is_featured ? 'unfeature' : 'feature')}>
                       {event.is_featured ? 'Unfeature' : 'Feature'}
@@ -429,9 +654,18 @@ export function AdminDashboard() {
             {categories.map((cat) => (
               <div className="table-row" key={cat.id}>
                 <span>
-                  <strong>{cat.name}</strong>
-                  <br />
-                  <small>{cat.description || 'No description'}</small>
+                  {editingCatId === cat.id ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                      <input value={editCatName} onChange={(e) => setEditCatName(e.target.value)} />
+                      <input value={editCatDesc} onChange={(e) => setEditCatDesc(e.target.value)} placeholder="Description" />
+                    </div>
+                  ) : (
+                    <>
+                      <strong>{cat.name}</strong>
+                      <br />
+                      <small>{cat.description || 'No description'}</small>
+                    </>
+                  )}
                 </span>
                 <span><code>{cat.slug}</code></span>
                 <span>
@@ -440,6 +674,16 @@ export function AdminDashboard() {
                   </span>
                 </span>
                 <span className="table-actions">
+                  {editingCatId === cat.id ? (
+                    <>
+                      <button onClick={() => handleSaveCategoryEdit(cat.id)}>Save</button>
+                      <button onClick={() => setEditingCatId(null)}>Cancel</button>
+                    </>
+                  ) : (
+                    <button onClick={() => { setEditingCatId(cat.id); setEditCatName(cat.name); setEditCatDesc(cat.description || '') }}>
+                      Edit
+                    </button>
+                  )}
                   <button onClick={() => handleToggleCategoryActive(cat.id)}>
                     {cat.is_active !== false ? 'Deactivate' : 'Activate'}
                   </button>
@@ -491,10 +735,51 @@ export function AdminDashboard() {
             </div>
             {locations.map((loc) => (
               <div className="table-row" key={loc.id}>
-                <span><strong>{loc.name}</strong></span>
-                <span>{loc.city}</span>
-                <span>{loc.district ? `${loc.district}, ` : ''}{loc.state}</span>
+                <span>
+                  {editingLocId === loc.id ? (
+                    <input value={editLocName} onChange={(e) => setEditLocName(e.target.value)} />
+                  ) : (
+                    <>
+                      <strong>{loc.name}</strong>
+                      {loc.is_verified_venue && (
+                        <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', background: '#2e7d32', color: '#fff', padding: '1px 5px', borderRadius: '4px' }}>
+                          Verified
+                        </span>
+                      )}
+                    </>
+                  )}
+                </span>
+                <span>
+                  {editingLocId === loc.id ? (
+                    <input value={editLocCity} onChange={(e) => setEditLocCity(e.target.value)} />
+                  ) : (
+                    loc.city
+                  )}
+                </span>
+                <span>
+                  {editingLocId === loc.id ? (
+                    <input value={editLocDistrict} onChange={(e) => setEditLocDistrict(e.target.value)} placeholder="District" />
+                  ) : (
+                    `${loc.district ? `${loc.district}, ` : ''}${loc.state}`
+                  )}
+                </span>
                 <span className="table-actions">
+                  {editingLocId === loc.id ? (
+                    <>
+                      <button onClick={() => handleSaveLocationEdit(loc.id)}>Save</button>
+                      <button onClick={() => setEditingLocId(null)}>Cancel</button>
+                    </>
+                  ) : (
+                    <button onClick={() => { setEditingLocId(loc.id); setEditLocName(loc.name); setEditLocCity(loc.city); setEditLocDistrict(loc.district || '') }}>
+                      Edit
+                    </button>
+                  )}
+                  <button onClick={() => handleVerifyLocation(loc.id)}>
+                    {loc.is_verified_venue ? 'Unverify' : 'Verify Venue'}
+                  </button>
+                  <button onClick={() => handleToggleLocationActive(loc.id)}>
+                    {loc.is_active !== false ? 'Disable' : 'Enable'}
+                  </button>
                   <button onClick={() => handleDeleteLocation(loc.id, loc.name)} style={{ color: '#ff6b6b' }}>
                     Delete
                   </button>

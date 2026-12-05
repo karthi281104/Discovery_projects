@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     # Discovery worker settings
     discovery_enabled: bool = True
     discovery_interval_minutes: int = 60
+    embedded_worker_enabled: bool = True
+    embedded_worker_interval_minutes: int = 15
     discovery_request_timeout: float = 15.0
     discovery_max_pages_per_source: int = 10
     discovery_max_concurrent_sources: int = 3

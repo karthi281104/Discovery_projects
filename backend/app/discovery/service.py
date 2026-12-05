@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import inspect
 import json
@@ -100,25 +101,58 @@ def is_source_locked(db: Session, source_id: int) -> bool:
     return active_run is not None
 
 
-def _resolve_category(db: Session, event_type: str, title: str) -> Optional[int]:
+def _resolve_category(
+    db: Session,
+    event_type: str,
+    title: str,
+    description: str | None = None,
+) -> Optional[int]:
     """
-    Finds best matching category for an event.
-    Returns None if no reliable match is found (no arbitrary fallback).
+    Finds best matching category for an event using event_type and title/description keywords.
+    Returns None if no reliable match is found.
     """
     slug_keywords = {
         "hackathon": "technology-hackathons",
         "competition": "technology-hackathons",
         "open_source": "technology-hackathons",
-        "workshop": "workshops-heritage",
-        "conference": "technology-hackathons",
-        "symposium": "technology-hackathons",
+        "workshop": "workshops-training",
+        "conference": "academic-research",
+        "symposium": "academic-research",
+        "webinar": "workshops-training",
         "startup": "business-startups",
+        "research": "academic-research",
     }
     target_slug = slug_keywords.get(event_type)
+
+    if not target_slug:
+        text = f"{title} {description or ''}".lower()
+        keyword_slug_rules: list[tuple[tuple[str, ...], str]] = [
+            (("hackathon", "hackfest", "ctf", "coding", "robotics", "ai ", "ml ", "iot", "tech fest", "open source", "foss", "tech", "developer"), "technology-hackathons"),
+            (("workshop", "bootcamp", "fdp", "masterclass", "training", "hands-on", "webinar", "course", "certification"), "workshops-training"),
+            (("symposium", "conference", "paper presentation", "research", "seminar", "colloquium", "conclave", "summit"), "academic-research"),
+            (("startup", "entrepreneur", "pitch", "investor", "vc ", "venture", "business", "msme", "networking", "freelancer"), "business-startups"),
+            (("marathon", "run ", "5k", "10k", "21k", "sports", "fitness", "tournament", "athletics", "cricket", "chess", "yoga", "swim"), "sports-fitness"),
+            (("cultural", "music", "dance", "bharatanatyam", "carnatic", "heritage", "art ", "arts ", "handloom", "craft", "literature", "drama", "theatre", "expo", "exhibition", "carnival", "festival", "pongal", "comedy", "show", "concert", "live in", "painting", "countdown", "party", "gala", "night", "brunch"), "cultural-arts"),
+            (("community", "social", "ngo", "volunteer", "climate", "civic", "forum", "sustainability", "alumni", "meetup", "people meet"), "community-social"),
+        ]
+        for keywords, slug in keyword_slug_rules:
+            if any(kw in text for kw in keywords):
+                target_slug = slug
+                break
+
     if target_slug:
         cat = db.scalar(select(Category).where(Category.slug == target_slug, Category.is_active.is_(True)))
         if cat:
             return cat.id
+        logger.warning(
+            "Category slug '%s' not found or inactive for event_type='%s' (title='%s').",
+            target_slug, event_type, title,
+        )
+    else:
+        logger.warning(
+            "No category mapping for event_type='%s' (title='%s'). Event will be created without a category.",
+            event_type, title,
+        )
     return None
 
 
@@ -181,7 +215,7 @@ async def run_discovery_for_source(
     try:
         connector = get_connector(source.source_type)
         raw_candidates = await connector.extract_candidates(source, fetcher)
-        run.pages_checked = max(1, getattr(connector, "pages_fetched", 1))
+        run.pages_checked = getattr(connector, "pages_fetched", 0)
         run.candidates_found = len(raw_candidates)
 
         for candidate in raw_candidates:
@@ -221,14 +255,135 @@ async def run_discovery_for_source(
             )
 
             if not val_result.is_valid:
-                run.validation_failures += 1
-                validation_exceptions.append({
-                    "title": clean_title,
-                    "url": canonical_source_url,
-                    "reasons": val_result.rejection_reasons,
-                    "evidence": val_result.evidence,
-                    "is_historical": val_result.is_historical,
-                })
+                # needs_review candidates are created as pending Events
+                # so they appear in the Admin Review Queue for manual approval.
+                if val_result.validation_outcome == "needs_review":
+                    existing_pending = find_matching_event(
+                        db,
+                        source_id=source.id,
+                        canonical_url=canonical_source_url,
+                        canonical_registration_url=canonical_reg_url,
+                        external_event_id=candidate.external_id,
+                        title=clean_title,
+                        start_date=start_dt,  # type: ignore[arg-type]
+                        organizer_name=organizer,
+                        city=detected_city,
+                    )
+                    if existing_pending:
+                        ev_src = db.scalar(
+                            select(EventSource).where(
+                                EventSource.event_id == existing_pending.id,
+                                EventSource.source_id == source.id,
+                            )
+                        )
+                        if ev_src:
+                            ev_src.last_seen = now
+                            ev_src.last_checked = now
+                        run.duplicates_skipped += 1
+                        continue
+
+                    run.validation_failures += 1
+                    category_id = _resolve_category(db, event_type, clean_title, clean_desc)
+                    location_id = _resolve_location(db, detected_city, detected_district)
+                    unique_slug = generate_unique_event_slug(db, clean_title)
+
+                    safe_banner = (
+                        candidate.banner_url
+                        if candidate.banner_url and (
+                            candidate.banner_url.startswith("http://") or candidate.banner_url.startswith("https://")
+                        )
+                        else None
+                    )
+                    persisted_desc = clean_desc or clean_short or clean_title
+
+                    new_event = Event(
+                        title=clean_title,
+                        slug=unique_slug,
+                        short_description=clean_short or clean_title,
+                        description=persisted_desc,
+                        start_date=start_dt,
+                        end_date=end_dt,
+                        registration_deadline=deadline_dt,
+                        organizer_name=organizer,
+                        organizer_website=candidate.organizer_website,
+                        registration_url=canonical_reg_url,
+                        official_website=canonical_source_url,
+                        banner_url=safe_banner,
+                        contact_email=candidate.contact_email,
+                        event_type=event_type,
+                        mode=mode,
+                        status="pending",
+                        city=detected_city,
+                        district=detected_district,
+                        venue=venue,
+                        state="Tamil Nadu",
+                        eligibility=candidate.eligibility,
+                        participation_fee=candidate.participation_fee,
+                        currency=candidate.currency or "INR",
+                        tags=candidate.tags or [event_type],
+                        is_published=False,
+                        is_featured=False,
+                        category_id=category_id,
+                        location_id=location_id,
+                        original_source_url=canonical_source_url,
+                        additional_source_urls=[],
+                        confidence_score=val_result.confidence_score,
+                        validation_outcome="needs_review",
+                        content_hash=compute_event_content_hash(clean_title, start_dt, detected_city),
+                        update_history=[],
+                        discovered_at=now,
+                        extracted_at=now,
+                        verified_at=None,
+                        starts_at=start_dt,
+                        ends_at=end_dt,
+                        organizer=organizer,
+                        ticket_url=canonical_reg_url,
+                        image_url=safe_banner,
+                    )
+                    db.add(new_event)
+                    db.flush()
+
+                    ev_source = EventSource(
+                        event_id=new_event.id,
+                        source_id=source.id,
+                        external_event_id=candidate.external_id,
+                        source_event_url=canonical_source_url,
+                        canonical_url=canonical_source_url,
+                        content_hash=compute_event_content_hash(clean_title, start_dt, detected_city),
+                        first_seen=now,
+                        last_seen=now,
+                        last_checked=now,
+                    )
+                    db.add(ev_source)
+                    db.flush()
+
+                    snapshot = EventSnapshot(
+                        event_source_id=ev_source.id,
+                        raw_payload=candidate.raw_payload,
+                        content_hash=compute_event_content_hash(clean_title, start_dt, detected_city),
+                        created_at=now,
+                    )
+                    db.add(snapshot)
+
+                    validation_exceptions.append({
+                        "title": clean_title,
+                        "url": canonical_source_url,
+                        "reasons": val_result.rejection_reasons,
+                        "evidence": val_result.evidence,
+                        "is_historical": val_result.is_historical,
+                        "status": "pending",
+                        "event_id": new_event.id,
+                    })
+                else:
+                    # Fully rejected candidates: record as exception only, no Event created
+                    run.validation_failures += 1
+                    validation_exceptions.append({
+                        "title": clean_title,
+                        "url": canonical_source_url,
+                        "reasons": val_result.rejection_reasons,
+                        "evidence": val_result.evidence,
+                        "is_historical": val_result.is_historical,
+                    })
                 continue
 
             # 3. Deduplication Check
@@ -300,15 +455,27 @@ async def run_discovery_for_source(
                 )
 
                 # Controlled Reactivation: If event was expired and a reliable source updates
-                # start_date to a future date, reactivate event to published
+                # start_date to a future date, move to draft first (per state machine),
+                # then publish only if publish requirements are met.
                 if existing_event.status == "expired" and start_dt and start_dt > now and not val_result.is_cancelled:
-                    existing_event.status = "published"
-                    existing_event.is_published = True
+                    existing_event.status = "draft"
+                    existing_event.is_published = False
+                    # Auto-publish only if all required fields are present
+                    if (
+                        existing_event.title
+                        and existing_event.description
+                        and existing_event.organizer_name
+                        and existing_event.registration_url
+                        and existing_event.start_date
+                    ):
+                        existing_event.status = "published"
+                        existing_event.is_published = True
                     logger.info(
-                        "Reactivated previously expired event #%d '%s' with new future start_date %s",
+                        "Reactivated previously expired event #%d '%s' with new future start_date %s (status=%s)",
                         existing_event.id,
                         existing_event.title,
                         start_dt.isoformat(),
+                        existing_event.status,
                     )
 
                 if end_dt:
@@ -353,8 +520,12 @@ async def run_discovery_for_source(
 
             else:
                 # 4. Create New Event & Auto-Publish
-                category_id = _resolve_category(db, event_type, clean_title)
+                category_id = _resolve_category(db, event_type, clean_title, clean_desc)
+                if category_id is None:
+                    logger.warning("No matching category found for event '%s' (type=%s)", clean_title, event_type)
                 location_id = _resolve_location(db, detected_city, detected_district)
+                if location_id is None:
+                    logger.warning("No matching location found for event '%s' (city=%s, district=%s)", clean_title, detected_city, detected_district)
                 unique_slug = generate_unique_event_slug(db, clean_title)
 
                 tags = candidate.tags or [event_type]
@@ -440,7 +611,8 @@ async def run_discovery_for_source(
 
         # Determine accurate run status
         if run.candidates_found == 0:
-            run.status = "success"
+            run.status = "failed"
+            run.error_message = "No candidates found from source"
         elif run.events_created == 0 and run.events_updated == 0 and run.duplicates_skipped == 0 and run.validation_failures > 0:
             # Everything found failed validation
             run.status = "failed"
@@ -474,20 +646,24 @@ async def run_discovery_for_source(
 
     except Exception as exc:
         logger.exception("Discovery run failed for source '%s': %s", source.name, exc)
-        db.rollback()
-
-        source.last_crawl_time = now
-        source.last_error = str(exc)
-
-        run.status = "failed"
-        run.completed_at = datetime.now(timezone.utc)
-        run.error_message = str(exc)
-        run.metrics = {"error": str(exc), "validation_exceptions": validation_exceptions}
-
-        db.add(source)
-        db.add(run)
-        db.commit()
-        db.refresh(run)
+        try:
+            db.rollback()
+            db_source = db.get(DiscoverySource, source_id)
+            db_run = db.get(DiscoveryRun, run.id)
+            if db_source is not None:
+                db_source.last_crawl_time = now
+                db_source.last_error = str(exc)
+            if db_run is not None:
+                db_run.status = "failed"
+                db_run.completed_at = datetime.now(timezone.utc)
+                db_run.error_message = str(exc)
+                db_run.metrics = {"error": str(exc), "validation_exceptions": validation_exceptions[:50]}
+                run = db_run
+            db.commit()
+            if db_run is not None:
+                db.refresh(run)
+        except Exception as persist_exc:
+            logger.error("Failed to persist failure state for DiscoveryRun #%s: %s", getattr(run, "id", None), persist_exc)
         return run
 
 
@@ -521,25 +697,23 @@ async def run_all_enabled_sources(
 
 def get_discovery_metrics(db: Session) -> DiscoveryMetrics:
     """Aggregates system-wide discovery metrics for the admin monitor across all 14 counters."""
-    # 1. queries_executed
-    query_execs = db.scalar(select(func.count(SearchQueryExecution.id))) or 0
-    campaign_queries = db.scalar(select(func.sum(SearchCampaign.queries_executed))) or 0
-    queries_executed = query_execs + campaign_queries
+    # 1. queries_executed — SearchQueryExecution is the granular per-query log;
+    #    SearchCampaign.queries_executed duplicates the same data, so use only one source.
+    queries_executed = db.scalar(select(func.count(SearchQueryExecution.id))) or 0
 
-    # 2. search_results_collected
-    query_results = db.scalar(select(func.sum(SearchQueryExecution.results_count))) or 0
-    campaign_results = db.scalar(select(func.sum(SearchCampaign.results_collected))) or 0
-    search_results_collected = query_results + campaign_results
+    # 2. search_results_collected — same deduplication logic as above.
+    search_results_collected = db.scalar(select(func.sum(SearchQueryExecution.results_count))) or 0
 
-    # 3. new_urls_discovered
-    urls_count = db.scalar(select(func.count(DiscoveredUrl.id))) or 0
-    query_urls = db.scalar(select(func.sum(SearchQueryExecution.new_urls_count))) or 0
-    new_urls_discovered = max(urls_count, query_urls)
+    # 3. new_urls_discovered — DiscoveredUrl is the persistent URL registry;
+    #    SearchQueryExecution.new_urls_count duplicates the same data, so use only one source.
+    new_urls_discovered = db.scalar(select(func.count(DiscoveredUrl.id))) or 0
 
-    # 4. new_sources_identified
-    total_sources = db.scalar(select(func.count(DiscoverySource.id))) or 0
-    campaign_sources = db.scalar(select(func.sum(SearchCampaign.sources_discovered))) or 0
-    new_sources_identified = max(total_sources, campaign_sources)
+    # 4. new_sources_identified — DiscoverySource is the persistent source registry;
+    #    SearchCampaign.sources_discovered duplicates the same data, so use only one source.
+    new_sources_identified = db.scalar(select(func.count(DiscoverySource.id))) or 0
+
+    # Legacy field: total_sources mirrors new_sources_identified for backward compatibility
+    total_sources = new_sources_identified
 
     # 5. pages_successfully_fetched
     pages_fetched_urls = db.scalar(
@@ -581,11 +755,12 @@ def get_discovery_metrics(db: Session) -> DiscoveryMetrics:
     # 10. candidates_requiring_review
     candidates_requiring_review = db.scalar(
         select(func.count(Event.id)).where(
+            Event.status.in_(["pending", "draft"]),
             or_(
                 Event.validation_outcome == "needs_review",
                 Event.status == "pending",
                 Event.status == "draft",
-            )
+            ),
         )
     ) or 0
 
@@ -739,21 +914,73 @@ class DiscoveryService:
         # Fallback to simple queries if combinator returned nothing
         if not filtered_specs:
             from app.discovery.search import QuerySpecification
+            from datetime import datetime as _dt, timezone as _tz
+            _year = str(_dt.now(_tz.utc).year)
             filtered_specs = [
-                QuerySpecification(f"{cat} {region} 2026", language="en", category=cat, location_target=region)
+                QuerySpecification(f"{cat} {region} {_year}", language="en", category=cat, location_target=region)
                 for cat in target_cats
             ]
-        # Limit queries for the interactive campaign request (max_pages is reused as a query cap)
+        # Limit queries and rotate away from recently executed ones so repeat runs discover new events
         max_q = max(len(target_cats) * 2, min(max_pages * 4, 20))
-        filtered_specs = filtered_specs[:max_q]
+        recent_cutoff = started_at - timedelta(hours=6)
+
+        selected_specs_with_page: list[tuple[Any, int]] = []
+        recent_execs: dict[str, tuple[datetime, int]] = {}
+        for spec in filtered_specs:
+            latest_exec = await self._db_scalar(
+                select(SearchQueryExecution)
+                .where(SearchQueryExecution.query_text == spec.query_text)
+                .order_by(SearchQueryExecution.executed_at.desc())
+                .limit(1)
+            )
+            if latest_exec is None:
+                selected_specs_with_page.append((spec, 1))
+            else:
+                exec_at = latest_exec.executed_at
+                if exec_at and exec_at.tzinfo is None:
+                    exec_at = exec_at.replace(tzinfo=timezone.utc)
+                recent_execs[spec.query_text] = (exec_at or recent_cutoff, latest_exec.page_number or 1)
+                if not exec_at or exec_at < recent_cutoff:
+                    selected_specs_with_page.append((spec, 1))
+
+        # If all filtered queries were run recently, advance page_number for oldest-run queries
+        if len(selected_specs_with_page) < max_q:
+            already_picked = {s.query_text for s, _ in selected_specs_with_page}
+            stale_candidates = [
+                (spec, recent_execs[spec.query_text][0], (recent_execs[spec.query_text][1] % 5) + 1)
+                for spec in filtered_specs
+                if spec.query_text not in already_picked and spec.query_text in recent_execs
+            ]
+            stale_candidates.sort(key=lambda item: item[1])
+            for spec, _, next_page in stale_candidates:
+                selected_specs_with_page.append((spec, next_page))
+                if len(selected_specs_with_page) >= max_q:
+                    break
+
+        selected_specs_with_page = selected_specs_with_page[:max_q]
 
         queries_executed = 0
         search_results_collected = 0
         all_hits: list[dict[str, Any]] = []
 
-        for spec in filtered_specs:
+        search_sem = asyncio.Semaphore(3)
+
+        async def _exec_one_query(spec_item: Any, p_num: int) -> tuple[Any, int, list[dict[str, Any]]]:
+            async with search_sem:
+                res_hits = await AutonomousSearchEngine.query_searxng(query=spec_item.query_text, page=p_num)
+                return spec_item, p_num, res_hits
+
+        query_results = await asyncio.gather(
+            *[_exec_one_query(spec, page_num) for spec, page_num in selected_specs_with_page],
+            return_exceptions=True,
+        )
+
+        for qr in query_results:
+            if isinstance(qr, Exception):
+                logger.warning("Autonomous search query failed: %s", qr)
+                continue
+            spec, page_num, hits = qr
             q = spec.query_text
-            hits = await AutonomousSearchEngine.query_searxng(query=q)
             queries_executed += 1
             search_results_collected += len(hits)
             all_hits.extend(hits)
@@ -761,7 +988,7 @@ class DiscoveryService:
             existing_exec = await self._db_scalar(
                 select(SearchQueryExecution).where(
                     SearchQueryExecution.query_text == q,
-                    SearchQueryExecution.page_number == 1,
+                    SearchQueryExecution.page_number == page_num,
                 ).order_by(SearchQueryExecution.executed_at.desc()).limit(1)
             )
             if existing_exec:
@@ -775,7 +1002,7 @@ class DiscoveryService:
                     language=spec.language,
                     category=spec.category or (target_cats[0] if target_cats else "General"),
                     location_target=spec.location_target or region,
-                    page_number=1,
+                    page_number=page_num,
                     results_count=len(hits),
                     new_urls_count=len(hits),
                     yield_score=1.0 if hits else 0.0,
@@ -810,6 +1037,8 @@ class DiscoveryService:
 
         # 1. URL & Source Discovery across ALL search hits
         candidates_to_fetch: list[tuple[str, str, DiscoveredUrl]] = []
+        recheck_candidates: list[tuple[str, str, DiscoveredUrl]] = []
+        fetch_cap = max(max_pages * 4, 12)
         for hit in unique_hits:
             raw_url = hit.get("url")
             if not raw_url:
@@ -840,8 +1069,10 @@ class DiscoveryService:
             existing_source = await self._db_scalar(
                 select(DiscoverySource).where(
                     or_(
-                        DiscoverySource.base_url.like(f"%{domain}%"),
-                        DiscoverySource.name == f"Discovered Source ({domain})"
+                        DiscoverySource.base_url == domain_root,
+                        DiscoverySource.base_url.like(f"%://{domain}/%"),
+                        DiscoverySource.base_url.like(f"%://{domain}"),
+                        DiscoverySource.name == f"Discovered Source ({domain})",
                     )
                 )
             )
@@ -849,7 +1080,7 @@ class DiscoveryService:
                 new_source = DiscoverySource(
                     name=f"Discovered Source ({domain})",
                     base_url=domain_root,
-                    source_type="html",
+                    source_type="auto",
                     region=region,
                     is_enabled=True,
                     crawl_interval=60,
@@ -858,11 +1089,43 @@ class DiscoveryService:
                 await self._db_flush()
                 new_sources_identified += 1
 
-            if len(candidates_to_fetch) < max_pages:
-                candidates_to_fetch.append((raw_url, canonical, disc_url))
+            # Prioritize unfetched (pending) URLs first; keep fetched hits as fallback for change detection
+            if disc_url.fetch_status == "pending":
+                if len(candidates_to_fetch) < fetch_cap:
+                    candidates_to_fetch.append((raw_url, canonical, disc_url))
+            elif disc_url.fetch_status == "fetched":
+                recheck_candidates.append((raw_url, canonical, disc_url))
 
-        # 2. Fetch and Extract Candidates for top prioritized target pages
+        # Drain additional pending URLs from the persistent discovery queue if capacity remains
+        if len(candidates_to_fetch) < fetch_cap:
+            queued_canonical = {c for _, c, _ in candidates_to_fetch}
+            res = await self._db_execute(
+                select(DiscoveredUrl)
+                .where(DiscoveredUrl.fetch_status == "pending")
+                .order_by(DiscoveredUrl.discovered_at.desc())
+                .limit(fetch_cap)
+            )
+            pending_rows = res.scalars().all() if hasattr(res, "scalars") else []
+            for p_url in pending_rows:
+                if p_url.canonical_url not in queued_canonical:
+                    candidates_to_fetch.append((p_url.raw_url, p_url.canonical_url, p_url))
+                    queued_canonical.add(p_url.canonical_url)
+                    if len(candidates_to_fetch) >= fetch_cap:
+                        break
+
+        # If queue has no more pending URLs, re-check fetched hits for event updates/changes
+        if len(candidates_to_fetch) < fetch_cap and recheck_candidates:
+            queued_canonical = {c for _, c, _ in candidates_to_fetch}
+            for item in recheck_candidates:
+                if item[1] not in queued_canonical:
+                    candidates_to_fetch.append(item)
+                    queued_canonical.add(item[1])
+                    if len(candidates_to_fetch) >= fetch_cap:
+                        break
+
+        # 2. Fetch and Extract Candidates for prioritized unfetched target pages
         for raw_url, canonical, disc_url in candidates_to_fetch:
+            parsed = urllib.parse.urlparse(raw_url)
             try:
                 page_data = await fetch_url_content(raw_url)
                 http_status = page_data.get("status", 200)
@@ -891,143 +1154,232 @@ class DiscoveryService:
                 except Exception:
                     clean_text_content = html_text[:3000]
 
+                extracted_items: list[dict[str, Any]] = []
                 extraction = await extract_with_ollama(clean_text_content)
-                if not extraction:
-                    continue
-
-                if hasattr(extraction, "model_dump"):
-                    extraction_dict = extraction.model_dump()
-                elif isinstance(extraction, dict):
-                    extraction_dict = extraction
+                if extraction:
+                    if hasattr(extraction, "model_dump"):
+                        extracted_items.append(extraction.model_dump())
+                    elif isinstance(extraction, dict):
+                        extracted_items.append(extraction)
                 else:
-                    extraction_dict = {}
-
-                is_event = extraction_dict.get("is_event", True) if "is_event" in extraction_dict else True
-                title = extraction_dict.get("title")
-                if not is_event or not title:
-                    continue
-
-                event_candidates_extracted += 1
-
-                start_str = extraction_dict.get("start_date")
-                end_str = extraction_dict.get("end_date")
-                venue_name = extraction_dict.get("venue_name")
-                city = extraction_dict.get("city") or "Chennai"
-                organizer = extraction_dict.get("organizer") or "Organizer"
-                reg_url = extraction_dict.get("registration_url") or raw_url
-                verbatim_quote = extraction_dict.get("verbatim_evidence_quote") or title
-
-                start_dt = None
-                if start_str:
+                    # Deterministic fallback when Ollama is unavailable:
+                    # 1. Extract ALL Schema.org Event items from JSON-LD (handles listing pages too)
                     try:
-                        start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                    except Exception:
-                        pass
+                        from bs4 import BeautifulSoup
+                        from app.discovery.connectors.jsonld import _extract_items
+                        from app.discovery.connectors.rss import extract_date_from_text
 
-                if not start_dt:
-                    start_dt = started_at + timedelta(days=14)
+                        soup_fb = BeautifulSoup(html_text, "html.parser")
+                        for script in soup_fb.find_all("script", type=lambda t: t and "ld+json" in t.lower()):
+                            try:
+                                jdata = json.loads((script.string or script.get_text() or "{}").strip())
+                                for item in _extract_items(jdata):
+                                    loc_data = item.get("location")
+                                    fb_venue = loc_data.get("name") if isinstance(loc_data, dict) else (loc_data if isinstance(loc_data, str) else None)
+                                    fb_city = None
+                                    if isinstance(loc_data, dict) and isinstance(loc_data.get("address"), dict):
+                                        fb_city = loc_data["address"].get("addressLocality")
+                                    org_data = item.get("organizer")
+                                    fb_org = org_data.get("name") if isinstance(org_data, dict) else (org_data if isinstance(org_data, str) else None)
+                                    extracted_items.append({
+                                        "is_event": True,
+                                        "title": item.get("name") or item.get("headline"),
+                                        "start_date": item.get("startDate"),
+                                        "end_date": item.get("endDate"),
+                                        "venue_name": fb_venue,
+                                        "city": fb_city,
+                                        "organizer": fb_org,
+                                        "registration_url": item.get("url") or raw_url,
+                                        "verbatim_evidence_quote": item.get("description") or clean_text_content[:500],
+                                    })
+                            except Exception:
+                                continue
 
-                end_dt = None
-                if end_str:
-                    try:
-                        end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
-                    except Exception:
-                        pass
+                        # 2. If no JSON-LD, try semantic event cards (.event-card, article.event, etc.)
+                        if not extracted_items:
+                            card_els = soup_fb.select(".event-card, .event-item, article.event, [data-event]")
+                            for el in card_els[:20]:
+                                h_el = el.select_one("h1, h2, h3, h4, .title")
+                                c_title = h_el.get_text(strip=True) if h_el else ""
+                                t_el = el.find("time") or el.select_one(".date, .time, .event-date")
+                                c_date = (t_el.get("datetime") or t_el.get_text(strip=True)) if t_el else extract_date_from_text(el.get_text(" ", strip=True))
+                                a_el = el.find("a", href=True)
+                                c_url = urllib.parse.urljoin(raw_url, str(a_el["href"])) if a_el else raw_url
+                                c_desc = el.get_text(" ", strip=True)
+                                if c_title and c_date:
+                                    extracted_items.append({
+                                        "is_event": True,
+                                        "title": c_title,
+                                        "start_date": c_date,
+                                        "end_date": None,
+                                        "venue_name": None,
+                                        "city": None,
+                                        "organizer": parsed.netloc,
+                                        "registration_url": c_url,
+                                        "verbatim_evidence_quote": c_desc[:600] or c_title,
+                                    })
 
-                matched_event = find_matching_event(
-                    self.sync_db,
-                    title=title,
-                    start_date=start_dt,
-                    city=city,
-                    canonical_url=canonical,
-                    canonical_registration_url=reg_url,
-                )
+                        # 3. Single-page HTML + date regex fallback
+                        if not extracted_items:
+                            h1 = soup_fb.select_one("h1, h2, title")
+                            fb_title = h1.get_text(strip=True) if h1 else ""
+                            time_el = soup_fb.find("time")
+                            fb_date = (time_el.get("datetime") or time_el.get_text(strip=True)) if time_el else (
+                                extract_date_from_text(fb_title) or extract_date_from_text(clean_text_content)
+                            )
+                            fb_reg = raw_url
+                            for a in soup_fb.find_all("a", href=True):
+                                lt = (a.get_text() or "").lower()
+                                hv = a["href"].lower()
+                                if any(k in lt or k in hv for k in ("register", "registration", "apply", "rsvp", "ticket")):
+                                    fb_reg = urllib.parse.urljoin(raw_url, a["href"])
+                                    break
+                            if fb_title and fb_date:
+                                extracted_items.append({
+                                    "is_event": True,
+                                    "title": fb_title,
+                                    "start_date": fb_date,
+                                    "end_date": None,
+                                    "venue_name": None,
+                                    "city": None,
+                                    "organizer": parsed.netloc,
+                                    "registration_url": fb_reg,
+                                    "verbatim_evidence_quote": clean_text_content[:600] or fb_title,
+                                })
+                    except Exception as fb_err:
+                        logger.debug("Deterministic fallback failed for %s: %s", raw_url, fb_err)
 
-                now_ts = datetime.now(timezone.utc)
+                for extraction_dict in extracted_items:
+                    is_event = extraction_dict.get("is_event", True) if "is_event" in extraction_dict else True
+                    title = clean_text(extraction_dict.get("title"))
+                    if not is_event or not title:
+                        continue
 
-                if matched_event:
-                    field_changed = handle_duplicate_event_update(
+                    event_candidates_extracted += 1
+
+                    start_str = extraction_dict.get("start_date")
+                    end_str = extraction_dict.get("end_date")
+                    venue_name = clean_text(extraction_dict.get("venue_name")) or None
+                    organizer = clean_text(extraction_dict.get("organizer")) or parsed.netloc or "Organizer"
+                    reg_url = normalize_url(extraction_dict.get("registration_url")) or raw_url
+                    verbatim_quote = clean_text(extraction_dict.get("verbatim_evidence_quote")) or title
+                    description_text = verbatim_quote if len(verbatim_quote) >= 40 else (clean_text_content[:600] or verbatim_quote)
+
+                    detected_district, detected_city = detect_district_and_city(
+                        venue_name,
+                        extraction_dict.get("city"),
+                        f"{title} {description_text}",
+                        region,
+                    )
+                    city = detected_city
+
+                    start_dt, _ = parse_date_with_metadata(str(start_str) if start_str else None)
+                    if not start_dt:
+                        # Skip candidates without a parseable start date — never fabricate dates
+                        continue
+
+                    end_dt, _ = parse_date_with_metadata(str(end_str) if end_str else None)
+
+                    matched_event = find_matching_event(
                         self.sync_db,
-                        matched_event,
-                        new_source_url=raw_url,
-                        new_start_date=start_dt,
-                        new_venue_name=venue_name,
-                        new_registration_url=reg_url,
-                        as_of=now_ts,
-                    )
-                    if field_changed:
-                        events_updated += 1
-                    else:
-                        duplicates_detected += 1
-                else:
-                    # Run real validation scoring instead of hardcoded 0.85
-                    validation = validate_candidate(
                         title=title,
-                        description=verbatim_quote,
                         start_date=start_dt,
-                        end_date=end_dt,
-                        registration_url=reg_url,
-                        organizer_name=organizer,
-                        venue=venue_name,
                         city=city,
-                        verbatim_evidence_quote=verbatim_quote,
-                        as_of=now_ts,
+                        canonical_url=canonical,
+                        canonical_registration_url=reg_url,
                     )
-                    confidence_score = validation.confidence_score
-                    outcome = validation.validation_outcome
 
-                    if validation.is_valid or outcome == "auto_published":
-                        initial_status = "published"
-                        initial_published = True
-                        valid_events += 1
-                        events_published += 1
-                    elif outcome == "needs_review":
-                        initial_status = "pending"
-                        initial_published = False
-                        valid_events += 1
-                        candidates_requiring_review += 1
+                    now_ts = datetime.now(timezone.utc)
+
+                    if matched_event:
+                        field_changed = handle_duplicate_event_update(
+                            self.sync_db,
+                            matched_event,
+                            new_source_url=raw_url,
+                            new_start_date=start_dt,
+                            new_venue_name=venue_name,
+                            new_registration_url=reg_url,
+                            as_of=now_ts,
+                        )
+                        if field_changed:
+                            events_updated += 1
+                        else:
+                            duplicates_detected += 1
                     else:
-                        # rejected — still record but don't publish
-                        initial_status = "draft"
-                        initial_published = False
-                        # don't increment valid_events
+                        # Run real validation scoring instead of hardcoded 0.85
+                        validation = validate_candidate(
+                            title=title,
+                            description=description_text,
+                            start_date=start_dt,
+                            end_date=end_dt,
+                            registration_url=reg_url,
+                            organizer_name=organizer,
+                            venue=venue_name,
+                            city=city,
+                            verbatim_evidence_quote=verbatim_quote,
+                            as_of=now_ts,
+                        )
+                        confidence_score = validation.confidence_score
+                        outcome = validation.validation_outcome
 
-                    content_hash = compute_event_content_hash(title, start_dt, city)
-                    slug = generate_unique_event_slug(self.sync_db, title)
+                        if validation.is_valid or outcome == "auto_published":
+                            initial_status = "published"
+                            initial_published = True
+                            valid_events += 1
+                            events_published += 1
+                        elif outcome == "needs_review":
+                            initial_status = "pending"
+                            initial_published = False
+                            valid_events += 1
+                            candidates_requiring_review += 1
+                        else:
+                            # rejected — still record but don't publish
+                            initial_status = "draft"
+                            initial_published = False
+                            # don't increment valid_events
 
-                    new_event = Event(
-                        title=title,
-                        slug=slug,
-                        description=verbatim_quote,
-                        short_description=title,
-                        organizer_name=organizer,
-                        registration_url=reg_url,
-                        official_website=canonical,
-                        start_date=start_dt,
-                        end_date=end_dt,
-                        starts_at=start_dt,
-                        ends_at=end_dt,
-                        organizer=organizer,
-                        ticket_url=reg_url,
-                        venue=venue_name,
-                        city=city,
-                        state=region,
-                        event_type="hackathon" if "hack" in title.lower() else ("symposium" if "symposium" in title.lower() else "workshop"),
-                        mode="offline",
-                        status=initial_status,
-                        is_published=initial_published,
-                        original_source_url=raw_url,
-                        additional_source_urls=[],
-                        confidence_score=confidence_score,
-                        validation_outcome=outcome,
-                        content_hash=content_hash,
-                        discovered_at=now_ts,
-                        extracted_at=now_ts,
-                        verified_at=now_ts,
-                        update_history=[],
-                    )
-                    self.db.add(new_event)
-                    await self._db_flush()
+                        event_type = detect_event_type(title, description_text)
+                        category_id = _resolve_category(self.sync_db, event_type, title, description_text)
+                        location_id = _resolve_location(self.sync_db, city, detected_district)
+                        content_hash = compute_event_content_hash(title, start_dt, city)
+                        slug = generate_unique_event_slug(self.sync_db, title)
+
+                        new_event = Event(
+                            title=title,
+                            slug=slug,
+                            description=description_text,
+                            short_description=description_text[:200] if description_text else title,
+                            organizer_name=organizer,
+                            registration_url=reg_url,
+                            official_website=canonical,
+                            start_date=start_dt,
+                            end_date=end_dt,
+                            starts_at=start_dt,
+                            ends_at=end_dt,
+                            organizer=organizer,
+                            ticket_url=reg_url,
+                            venue=venue_name,
+                            city=city,
+                            district=detected_district,
+                            state=region,
+                            category_id=category_id,
+                            location_id=location_id,
+                            event_type=event_type,
+                            mode="online" if (city is None and "online" in description_text.lower()) else "offline",
+                            status=initial_status,
+                            is_published=initial_published,
+                            original_source_url=raw_url,
+                            additional_source_urls=[],
+                            confidence_score=confidence_score,
+                            validation_outcome=outcome,
+                            content_hash=content_hash,
+                            discovered_at=now_ts,
+                            extracted_at=now_ts,
+                            verified_at=now_ts,
+                            update_history=[],
+                        )
+                        self.db.add(new_event)
+                        await self._db_flush()
             except Exception as item_err:
                 logger.warning("Error processing candidate %s: %s", raw_url, item_err)
                 source_failures += 1

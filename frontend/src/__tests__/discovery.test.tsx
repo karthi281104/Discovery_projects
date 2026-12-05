@@ -145,10 +145,10 @@ describe('DiscoveryMonitor Component', () => {
     render(<DiscoveryMonitor />)
 
     await waitFor(() => {
-      expect(screen.getByText('Search Internet')).toBeDefined()
+      expect(screen.getByText('Autonomous Search')).toBeDefined()
     })
 
-    fireEvent.click(screen.getByText('Search Internet'))
+    fireEvent.click(screen.getByText('Autonomous Search'))
 
     await waitFor(() => {
       expect(campaignSpy).toHaveBeenCalledTimes(1)

@@ -1,15 +1,22 @@
 import { FormEvent, useEffect, useState } from 'react'
 import {
+  autoCategorizeAdminEvents,
+  bulkAdminEventAction,
+  changeAdminEventStatus,
   createAdminDiscoverySource,
   deleteAdminDiscoverySource,
   getAdminDiscoveryCandidates,
   getAdminDiscoveryMetrics,
   getAdminDiscoveryRuns,
   getAdminDiscoverySources,
+  getAdminLifecycleDiagnostics,
   getAdminPublishedEvents,
   getAdminReviewQueue,
+  getAdminUrlQueueStats,
+  runAdminLifecycleReconcile,
   toggleAdminDiscoverySource,
   triggerAdminAutonomousCampaign,
+  triggerAdminSearchCampaign,
   triggerAdminDiscoveryAll,
   triggerAdminDiscoverySource,
   updateAdminDiscoverySource,
@@ -26,7 +33,7 @@ import type {
 
 export function DiscoveryMonitor() {
   // Navigation tab inside Discovery Monitor
-  const [activeTab, setActiveTab] = useState<'sources' | 'review' | 'published' | 'exceptions'>('sources')
+  const [activeTab, setActiveTab] = useState<'sources' | 'review' | 'published' | 'exceptions' | 'maintenance'>('sources')
 
   // Section-level states: [data, loading, error]
   const [metrics, setMetrics] = useState<DiscoveryMetrics | null>(null)
@@ -70,8 +77,24 @@ export function DiscoveryMonitor() {
   const [sourceRegion, setSourceRegion] = useState('Tamil Nadu')
   const [sourceInterval, setSourceInterval] = useState(60)
 
+  // Autonomous Campaign parameters
+  const [campaignRegion, setCampaignRegion] = useState('Tamil Nadu')
+  const [campaignCategories, setCampaignCategories] = useState<string[]>(['Hackathon', 'Symposium', 'Workshop', 'Tech Meetup'])
+  const [campaignLanguages, setCampaignLanguages] = useState<string[]>(['en', 'ta'])
+  const [campaignMaxPages, setCampaignMaxPages] = useState(3)
+
   // Run detail modal
   const [selectedRun, setSelectedRun] = useState<DiscoveryRun | null>(null)
+
+  // Filters, bulk selection & maintenance state
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'enabled' | 'errors'>('all')
+  const [reviewSearch, setReviewSearch] = useState('')
+  const [selectedReviewIds, setSelectedReviewIds] = useState<Array<string | number>>([])
+  const [publishedSearch, setPublishedSearch] = useState('')
+  const [lifecycleDiag, setLifecycleDiag] = useState<Record<string, number> | null>(null)
+  const [queueStats, setQueueStats] = useState<{ pending: number; fetched: number; failed: number; total: number } | null>(null)
+  const [reconcileReport, setReconcileReport] = useState<{ total_events: number; corrections_count: number; applied: boolean } | null>(null)
+  const [maintenanceLoading, setMaintenanceLoading] = useState(false)
 
   const loadMetrics = async () => {
     setMetricsLoading(true)
@@ -116,7 +139,7 @@ export function DiscoveryMonitor() {
     setCandidatesLoading(true)
     setCandidatesError(null)
     try {
-      const data = await getAdminDiscoveryCandidates(25)
+      const data = await getAdminDiscoveryCandidates(200)
       setCandidates(data)
     } catch (err) {
       setCandidatesError((err as Error).message)
@@ -129,7 +152,7 @@ export function DiscoveryMonitor() {
     setReviewLoading(true)
     setReviewError(null)
     try {
-      const data = await getAdminReviewQueue(50)
+      const data = await getAdminReviewQueue(200)
       setReviewEvents(data)
     } catch (err) {
       setReviewError((err as Error).message)
@@ -142,7 +165,7 @@ export function DiscoveryMonitor() {
     setPublishedLoading(true)
     setPublishedError(null)
     try {
-      const data = await getAdminPublishedEvents(50)
+      const data = await getAdminPublishedEvents(200)
       setPublishedEvents(data)
     } catch (err) {
       setPublishedError((err as Error).message)
@@ -185,10 +208,10 @@ export function DiscoveryMonitor() {
     setSuccessMsg(null)
     try {
       const result = await triggerAdminAutonomousCampaign({
-        region: 'Tamil Nadu',
-        categories: ['Hackathon', 'Symposium', 'Workshop', 'Tech Meetup'],
-        languages: ['en', 'ta'],
-        max_pages: 3,
+        region: campaignRegion,
+        categories: campaignCategories,
+        languages: campaignLanguages,
+        max_pages: campaignMaxPages,
       })
       setSuccessMsg(
         `Autonomous campaign completed in ${result.discovery_execution_duration}s: ` +
@@ -196,6 +219,23 @@ export function DiscoveryMonitor() {
         `${result.new_urls_discovered} URLs discovered, ${result.event_candidates_extracted} candidates extracted, ` +
         `${result.events_published} published, ${result.candidates_requiring_review} for review, ` +
         `${result.events_updated} updated, ${result.duplicates_detected} duplicates.`
+      )
+      loadAll()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
+  }
+
+  const handleRunSearchCampaign = async () => {
+    setActionLoading(true)
+    setGlobalError(null)
+    setSuccessMsg(null)
+    try {
+      const result = await triggerAdminSearchCampaign()
+      setSuccessMsg(
+        `Search campaign completed: ${result.status} — ${result.queries_executed} queries, ${result.results_collected} results, ${result.sources_discovered} sources discovered.`
       )
       loadAll()
     } catch (err) {
@@ -245,9 +285,12 @@ export function DiscoveryMonitor() {
 
   const handleApprove = async (eventId: string | number) => {
     setActionLoading(true)
+    setGlobalError(null)
     try {
-      await updateEventAction(eventId, 'publish')
-      setSuccessMsg(`Event #${eventId} successfully approved and published!`)
+      const updated = await updateEventAction(eventId, 'publish')
+      setReviewEvents((prev) => (prev ? prev.filter((e) => e.id !== eventId) : prev))
+      setSelectedReviewIds((prev) => prev.filter((id) => id !== eventId))
+      setSuccessMsg(`Event "${updated.title || `#${eventId}`}" approved and published to public site!`)
       if (evidenceEvent && evidenceEvent.id === eventId) {
         setEvidenceEvent(null)
       }
@@ -264,8 +307,11 @@ export function DiscoveryMonitor() {
   const handleReject = async (eventId: string | number) => {
     if (!window.confirm('Are you sure you want to reject this event candidate?')) return
     setActionLoading(true)
+    setGlobalError(null)
     try {
       await updateEventAction(eventId, 'reject')
+      setReviewEvents((prev) => (prev ? prev.filter((e) => e.id !== eventId) : prev))
+      setSelectedReviewIds((prev) => prev.filter((id) => id !== eventId))
       setSuccessMsg(`Event #${eventId} rejected.`)
       if (evidenceEvent && evidenceEvent.id === eventId) {
         setEvidenceEvent(null)
@@ -276,6 +322,105 @@ export function DiscoveryMonitor() {
       setGlobalError((err as Error).message)
     } finally {
       setActionLoading(false)
+    }
+  }
+
+  const handleBulkReview = async (action: 'publish' | 'reject') => {
+    if (selectedReviewIds.length === 0) return
+    if (action === 'reject' && !window.confirm(`Reject ${selectedReviewIds.length} selected review candidate(s)?`)) return
+    setActionLoading(true)
+    setGlobalError(null)
+    try {
+      const res = await bulkAdminEventAction(selectedReviewIds, action)
+      setReviewEvents((prev) => (prev ? prev.filter((e) => !selectedReviewIds.includes(e.id)) : prev))
+      setSelectedReviewIds([])
+      setSuccessMsg(`Bulk ${action}: ${res.succeeded}/${res.requested} event(s) processed.`)
+      loadReviewQueue()
+      loadPublishedEvents()
+      loadMetrics()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
+  }
+
+  const handlePublishedToggleFeature = async (ev: Event) => {
+    setActionLoading(true)
+    setGlobalError(null)
+    try {
+      await updateEventAction(ev.id, ev.is_featured ? 'unfeature' : 'feature')
+      setSuccessMsg(`Event "${ev.title}" ${ev.is_featured ? 'unfeatured' : 'featured'}.`)
+      loadPublishedEvents()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
+  }
+
+  const handlePublishedUnpublish = async (ev: Event) => {
+    setActionLoading(true)
+    setGlobalError(null)
+    try {
+      await changeAdminEventStatus(ev.id, 'draft')
+      setPublishedEvents((prev) => (prev ? prev.filter((e) => e.id !== ev.id) : prev))
+      setSuccessMsg(`Event "${ev.title}" moved back to draft.`)
+      loadPublishedEvents()
+      loadMetrics()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
+  }
+
+  const loadMaintenanceData = async () => {
+    setMaintenanceLoading(true)
+    try {
+      const [diag, qStats] = await Promise.all([
+        getAdminLifecycleDiagnostics().catch(() => null),
+        getAdminUrlQueueStats().catch(() => null),
+      ])
+      if (diag) setLifecycleDiag(diag)
+      if (qStats) setQueueStats(qStats)
+    } finally {
+      setMaintenanceLoading(false)
+    }
+  }
+
+  const handleLifecycleReconcile = async (dryRun: boolean) => {
+    setMaintenanceLoading(true)
+    setGlobalError(null)
+    try {
+      const res = await runAdminLifecycleReconcile(dryRun)
+      setReconcileReport(res)
+      setSuccessMsg(
+        dryRun
+          ? `Lifecycle dry-run complete: ${res.corrections_count} event(s) would be updated.`
+          : `Lifecycle reconciliation applied: ${res.corrections_count} event(s) updated.`,
+      )
+      loadMaintenanceData()
+      loadMetrics()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setMaintenanceLoading(false)
+    }
+  }
+
+  const handleAutoCategorizeAll = async () => {
+    setMaintenanceLoading(true)
+    setGlobalError(null)
+    try {
+      const res = await autoCategorizeAdminEvents()
+      setSuccessMsg(`Auto-categorized ${res.categorized} of ${res.checked} uncategorized event(s).`)
+      loadPublishedEvents()
+      loadReviewQueue()
+    } catch (err) {
+      setGlobalError((err as Error).message)
+    } finally {
+      setMaintenanceLoading(false)
     }
   }
 
@@ -514,6 +659,23 @@ export function DiscoveryMonitor() {
         >
           ⚠️ Exceptions {candidates ? `(${candidates.length})` : ''}
         </button>
+        <button
+          onClick={() => {
+            setActiveTab('maintenance')
+            loadMaintenanceData()
+          }}
+          style={{
+            padding: '0.5rem 1rem',
+            background: activeTab === 'maintenance' ? '#333' : 'transparent',
+            border: activeTab === 'maintenance' ? '1px solid #64b5f6' : '1px solid transparent',
+            color: activeTab === 'maintenance' ? '#64b5f6' : '#aaa',
+            borderRadius: '4px',
+            cursor: 'pointer',
+            fontWeight: activeTab === 'maintenance' ? 'bold' : 'normal',
+          }}
+        >
+          🛠️ Lifecycle & Health
+        </button>
       </div>
 
       {/* Tab 1: Sources & Runs */}
@@ -527,7 +689,10 @@ export function DiscoveryMonitor() {
                 {actionLoading ? 'Running...' : 'Trigger All Sources'}
               </button>
               <button onClick={handleSearchCampaign} disabled={actionLoading} className="action-button">
-                Search Internet
+                Autonomous Search
+              </button>
+              <button onClick={handleRunSearchCampaign} disabled={actionLoading} className="action-button" style={{ background: '#1976d2' }}>
+                Search Campaign
               </button>
               <button onClick={openAddModal} className="primary-button">
                 + Add New Source
@@ -535,7 +700,70 @@ export function DiscoveryMonitor() {
             </div>
           </div>
 
+          {/* Autonomous Campaign Parameters */}
+          <div style={{ background: '#1c1c1e', padding: '1rem', borderRadius: '8px', marginBottom: '1.5rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.85rem', color: '#888', marginBottom: '0.5rem' }}>Region</label>
+              <input
+                value={campaignRegion}
+                onChange={(e) => setCampaignRegion(e.target.value)}
+                placeholder="Tamil Nadu"
+                style={{ width: '100%', padding: '0.5rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.85rem', color: '#888', marginBottom: '0.5rem' }}>Categories (comma-separated)</label>
+              <input
+                value={campaignCategories.join(', ')}
+                onChange={(e) => setCampaignCategories(e.target.value.split(',').map(c => c.trim()).filter(Boolean))}
+                placeholder="Hackathon, Symposium, Workshop"
+                style={{ width: '100%', padding: '0.5rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.85rem', color: '#888', marginBottom: '0.5rem' }}>Languages (comma-separated)</label>
+              <input
+                value={campaignLanguages.join(', ')}
+                onChange={(e) => setCampaignLanguages(e.target.value.split(',').map(c => c.trim()).filter(Boolean))}
+                placeholder="en, ta"
+                style={{ width: '100%', padding: '0.5rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.85rem', color: '#888', marginBottom: '0.5rem' }}>Max Pages</label>
+              <input
+                type="number"
+                value={campaignMaxPages}
+                onChange={(e) => setCampaignMaxPages(Number(e.target.value) || 3)}
+                min="1"
+                style={{ width: '100%', padding: '0.5rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+            </div>
+          </div>
+
           {/* Sources Table */}
+          {sources !== null && sources.length > 0 && (
+            <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', alignItems: 'center' }}>
+              <span style={{ fontSize: '0.85rem', color: '#888' }}>Filter sources:</span>
+              {(['all', 'enabled', 'errors'] as const).map((f) => (
+                <button
+                  key={f}
+                  onClick={() => setSourceFilter(f)}
+                  style={{
+                    padding: '0.25rem 0.7rem',
+                    fontSize: '0.8rem',
+                    borderRadius: '4px',
+                    border: '1px solid #444',
+                    background: sourceFilter === f ? '#1976d2' : '#222',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {f === 'all' ? `All (${sources.length})` : f === 'enabled' ? `Enabled (${sources.filter((s) => s.is_enabled).length})` : `With Errors (${sources.filter((s) => Boolean(s.last_error)).length})`}
+                </button>
+              ))}
+            </div>
+          )}
           {sourcesError ? (
             <div className="error-state" style={{ marginBottom: '3rem' }}>
               <span>Failed to load discovery sources: {sourcesError}</span>
@@ -562,7 +790,13 @@ export function DiscoveryMonitor() {
                   </tr>
                 </thead>
                 <tbody>
-                  {sources.map((src) => (
+                  {sources
+                    .filter((src) => {
+                      if (sourceFilter === 'enabled') return src.is_enabled
+                      if (sourceFilter === 'errors') return Boolean(src.last_error)
+                      return true
+                    })
+                    .map((src) => (
                     <tr key={src.id}>
                       <td>
                         <button
@@ -707,12 +941,43 @@ export function DiscoveryMonitor() {
       {/* Tab 2: Review Queue */}
       {activeTab === 'review' && (
         <div style={{ marginBottom: '3rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', gap: '0.75rem', flexWrap: 'wrap' }}>
             <h2>Review Queue (Candidates Requiring Review)</h2>
-            <button onClick={loadReviewQueue} disabled={reviewLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
-              {reviewLoading ? 'Refreshing...' : 'Refresh Queue'}
-            </button>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+              <input
+                value={reviewSearch}
+                onChange={(e) => setReviewSearch(e.target.value)}
+                placeholder="Filter review queue..."
+                style={{ padding: '0.4rem 0.7rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+              <button onClick={loadReviewQueue} disabled={reviewLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+                {reviewLoading ? 'Refreshing...' : 'Refresh Queue'}
+              </button>
+            </div>
           </div>
+
+          {selectedReviewIds.length > 0 && (
+            <div style={{ background: '#1c1c1e', padding: '0.75rem 1rem', borderRadius: '6px', marginBottom: '1rem', display: 'flex', gap: '0.5rem', alignItems: 'center', border: '1px solid #444' }}>
+              <strong>{selectedReviewIds.length} selected:</strong>
+              <button
+                onClick={() => handleBulkReview('publish')}
+                disabled={actionLoading}
+                style={{ padding: '0.3rem 0.7rem', background: '#2e7d32', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+              >
+                Approve Selected
+              </button>
+              <button
+                onClick={() => handleBulkReview('reject')}
+                disabled={actionLoading}
+                style={{ padding: '0.3rem 0.7rem', background: '#c62828', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+              >
+                Reject Selected
+              </button>
+              <button onClick={() => setSelectedReviewIds([])} style={{ padding: '0.3rem 0.7rem', cursor: 'pointer' }}>
+                Clear
+              </button>
+            </div>
+          )}
 
           {reviewError ? (
             <div className="error-state">
@@ -728,6 +993,21 @@ export function DiscoveryMonitor() {
               <table className="admin-table">
                 <thead>
                   <tr>
+                    <th>
+                      <input
+                        type="checkbox"
+                        aria-label="Select all review events"
+                        checked={reviewEvents.length > 0 && reviewEvents.every((e) => selectedReviewIds.includes(e.id))}
+                        onChange={() => {
+                          const allIds = reviewEvents.map((e) => e.id)
+                          if (allIds.length > 0 && allIds.every((id) => selectedReviewIds.includes(id))) {
+                            setSelectedReviewIds([])
+                          } else {
+                            setSelectedReviewIds(allIds)
+                          }
+                        }}
+                      />
+                    </th>
                     <th>Confidence</th>
                     <th>Event Details</th>
                     <th>Location</th>
@@ -737,8 +1017,30 @@ export function DiscoveryMonitor() {
                   </tr>
                 </thead>
                 <tbody>
-                  {reviewEvents.map((ev) => (
+                  {reviewEvents
+                    .filter((ev) => {
+                      if (!reviewSearch.trim()) return true
+                      const q = reviewSearch.toLowerCase()
+                      return (
+                        ev.title.toLowerCase().includes(q) ||
+                        (ev.organizer_name || '').toLowerCase().includes(q) ||
+                        (ev.city || '').toLowerCase().includes(q)
+                      )
+                    })
+                    .map((ev) => (
                     <tr key={ev.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${ev.title}`}
+                          checked={selectedReviewIds.includes(ev.id)}
+                          onChange={() =>
+                            setSelectedReviewIds((prev) =>
+                              prev.includes(ev.id) ? prev.filter((x) => x !== ev.id) : [...prev, ev.id],
+                            )
+                          }
+                        />
+                      </td>
                       <td>
                         <span
                           style={{
@@ -782,7 +1084,13 @@ export function DiscoveryMonitor() {
                         </button>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: '0.4rem' }}>
+                        <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                          <a
+                            href={`/admin/events/${ev.id}/edit`}
+                            style={{ fontSize: '0.75rem', color: '#64b5f6', textDecoration: 'none', marginRight: '0.2rem' }}
+                          >
+                            Edit
+                          </a>
                           <button
                             onClick={() => handleApprove(ev.id)}
                             disabled={actionLoading}
@@ -827,11 +1135,19 @@ export function DiscoveryMonitor() {
       {/* Tab 3: Published Events */}
       {activeTab === 'published' && (
         <div style={{ marginBottom: '3rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', gap: '0.75rem', flexWrap: 'wrap' }}>
             <h2>Published Events (Discovered & Auto-Published)</h2>
-            <button onClick={loadPublishedEvents} disabled={publishedLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
-              {publishedLoading ? 'Refreshing...' : 'Refresh List'}
-            </button>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+              <input
+                value={publishedSearch}
+                onChange={(e) => setPublishedSearch(e.target.value)}
+                placeholder="Filter published events..."
+                style={{ padding: '0.4rem 0.7rem', background: '#111', border: '1px solid #333', color: '#fff', borderRadius: '4px' }}
+              />
+              <button onClick={loadPublishedEvents} disabled={publishedLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+                {publishedLoading ? 'Refreshing...' : 'Refresh List'}
+              </button>
+            </div>
           </div>
 
           {publishedError ? (
@@ -853,11 +1169,21 @@ export function DiscoveryMonitor() {
                     <th>City / Venue</th>
                     <th>Start Date</th>
                     <th>Confidence</th>
-                    <th>Evidence</th>
+                    <th>Actions & Evidence</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {publishedEvents.map((ev) => (
+                  {publishedEvents
+                    .filter((ev) => {
+                      if (!publishedSearch.trim()) return true
+                      const q = publishedSearch.toLowerCase()
+                      return (
+                        ev.title.toLowerCase().includes(q) ||
+                        (ev.organizer_name || '').toLowerCase().includes(q) ||
+                        (ev.city || '').toLowerCase().includes(q)
+                      )
+                    })
+                    .map((ev) => (
                     <tr key={ev.id}>
                       <td>
                         <span
@@ -885,20 +1211,50 @@ export function DiscoveryMonitor() {
                         </span>
                       </td>
                       <td>
-                        <button
-                          onClick={() => setEvidenceEvent(ev)}
-                          style={{
-                            padding: '0.25rem 0.6rem',
-                            fontSize: '0.75rem',
-                            background: '#333',
-                            color: '#fff',
-                            border: '1px solid #555',
-                            borderRadius: '4px',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          🔍 View Evidence
-                        </button>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <a
+                            href={`/events/${ev.slug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{ fontSize: '0.75rem', color: '#64b5f6', textDecoration: 'none' }}
+                          >
+                            View Public ↗
+                          </a>
+                          <a
+                            href={`/admin/events/${ev.id}/edit`}
+                            style={{ fontSize: '0.75rem', color: '#aaa', textDecoration: 'none' }}
+                          >
+                            Edit
+                          </a>
+                          <button
+                            onClick={() => handlePublishedToggleFeature(ev)}
+                            disabled={actionLoading}
+                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.75rem', cursor: 'pointer' }}
+                          >
+                            {ev.is_featured ? 'Unfeature' : 'Feature'}
+                          </button>
+                          <button
+                            onClick={() => handlePublishedUnpublish(ev)}
+                            disabled={actionLoading}
+                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.75rem', cursor: 'pointer' }}
+                          >
+                            Unpublish
+                          </button>
+                          <button
+                            onClick={() => setEvidenceEvent(ev)}
+                            style={{
+                              padding: '0.25rem 0.6rem',
+                              fontSize: '0.75rem',
+                              background: '#333',
+                              color: '#fff',
+                              border: '1px solid #555',
+                              borderRadius: '4px',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            🔍 View Evidence
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -912,7 +1268,12 @@ export function DiscoveryMonitor() {
       {/* Tab 4: Candidate Exceptions */}
       {activeTab === 'exceptions' && (
         <div>
-          <h2 style={{ marginBottom: '1rem' }}>Candidate Exceptions / Validation Failures {candidates !== null ? `(${candidates.length})` : ''}</h2>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+            <h2>Candidate Exceptions / Validation Failures {candidates !== null ? `(${candidates.length})` : ''}</h2>
+            <button onClick={loadCandidates} disabled={candidatesLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+              {candidatesLoading ? 'Refreshing...' : 'Refresh Exceptions'}
+            </button>
+          </div>
           {candidatesError ? (
             <div className="error-state">
               <span>Failed to load candidate exceptions: {candidatesError}</span>
@@ -960,6 +1321,60 @@ export function DiscoveryMonitor() {
         </div>
       )}
 
+      {/* Tab 5: Lifecycle & Health Maintenance */}
+      {activeTab === 'maintenance' && (
+        <div style={{ marginBottom: '3rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <h2>Lifecycle Diagnostics & Maintenance</h2>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button onClick={loadMaintenanceData} disabled={maintenanceLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+                Refresh Diagnostics
+              </button>
+              <button onClick={handleAutoCategorizeAll} disabled={maintenanceLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+                Auto-Categorize All Events
+              </button>
+              <button onClick={() => handleLifecycleReconcile(true)} disabled={maintenanceLoading} style={{ padding: '0.4rem 0.8rem', cursor: 'pointer' }}>
+                Simulate Lifecycle Dry-Run
+              </button>
+              <button onClick={() => handleLifecycleReconcile(false)} disabled={maintenanceLoading} style={{ padding: '0.4rem 0.8rem', background: '#1976d2', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>
+                Apply Lifecycle Reconcile
+              </button>
+            </div>
+          </div>
+
+          {lifecycleDiag && (
+            <div className="metrics-grid" style={{ marginBottom: '1.5rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '1rem' }}>
+              <div className="metric-card"><span>Total Events</span><strong>{lifecycleDiag.total_events ?? 0}</strong></div>
+              <div className="metric-card"><span>Published</span><strong style={{ color: '#4caf50' }}>{lifecycleDiag.published_events ?? 0}</strong></div>
+              <div className="metric-card"><span>Future</span><strong>{lifecycleDiag.future_events ?? 0}</strong></div>
+              <div className="metric-card"><span>Ongoing</span><strong style={{ color: '#64b5f6' }}>{lifecycleDiag.ongoing_events ?? 0}</strong></div>
+              <div className="metric-card"><span>Expired</span><strong>{lifecycleDiag.expired_events ?? 0}</strong></div>
+              <div className="metric-card"><span>Past Still Published</span><strong style={{ color: '#ff9800' }}>{lifecycleDiag.past_events_still_published ?? 0}</strong></div>
+              <div className="metric-card"><span>Missing End Date</span><strong>{lifecycleDiag.events_missing_end_date ?? 0}</strong></div>
+            </div>
+          )}
+
+          {queueStats && (
+            <div style={{ background: '#1c1c1e', padding: '1rem', borderRadius: '8px', marginBottom: '1.5rem', border: '1px solid #333' }}>
+              <h3 style={{ marginBottom: '0.75rem' }}>URL Discovery Queue</h3>
+              <div style={{ display: 'flex', gap: '2rem', flexWrap: 'wrap' }}>
+                <span>Pending: <strong style={{ color: '#64b5f6' }}>{queueStats.pending}</strong></span>
+                <span>Fetched: <strong style={{ color: '#4caf50' }}>{queueStats.fetched}</strong></span>
+                <span>Failed / Blocked: <strong style={{ color: '#ffa726' }}>{queueStats.failed}</strong></span>
+                <span>Total URLs: <strong>{queueStats.total}</strong></span>
+              </div>
+            </div>
+          )}
+
+          {reconcileReport && (
+            <div style={{ background: '#1c1c1e', padding: '1rem', borderRadius: '8px', border: '1px solid #333' }}>
+              <strong>Last Reconcile ({reconcileReport.applied ? 'Applied' : 'Dry-Run'}):</strong>{' '}
+              {reconcileReport.corrections_count} correction(s) across {reconcileReport.total_events} event(s).
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Source Modal */}
       {showSourceModal && (
         <div className="modal-backdrop" style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
@@ -977,6 +1392,7 @@ export function DiscoveryMonitor() {
               <label>
                 Source Type
                 <select value={sourceType} onChange={(e) => setSourceType(e.target.value as SourceType)}>
+                  <option value="auto">Auto-Detect (JSON-LD / RSS / HTML)</option>
                   <option value="rss">RSS / Atom XML Feed</option>
                   <option value="jsonld">Schema.org JSON-LD Event Webpage</option>
                   <option value="html">HTML Semantic Listing</option>

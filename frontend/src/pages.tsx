@@ -108,7 +108,7 @@ export function ExplorePage() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [filters, setFilters] = useState({
     search: searchParams.get('search') || '',
     category: searchParams.get('category') || '',
@@ -136,6 +136,20 @@ export function ExplorePage() {
       .catch((reason: Error) => setError(reason.message))
       .finally(() => setLoading(false))
   }, [filters])
+
+  // Keep the URL in sync with filters so users can bookmark/share filtered views
+  useEffect(() => {
+    const next: Record<string, string> = {}
+    if (filters.search) next.search = filters.search
+    if (filters.category) next.category = filters.category
+    if (filters.city) next.city = filters.city
+    if (filters.mode) next.mode = filters.mode
+    if (filters.time) next.time = filters.time
+    if (filters.featured) next.featured = filters.featured
+    if (filters.sort !== 'start_date') next.sort = filters.sort
+    if (filters.page !== '1') next.page = filters.page
+    setSearchParams(next, { replace: true })
+  }, [filters, setSearchParams])
 
   const change = (key: string, value: string) =>
     setFilters((current) => ({
@@ -189,6 +203,23 @@ export function ExplorePage() {
           <option value="ongoing">Ongoing</option>
           <option value="past">Past</option>
         </select>
+        {filters.time && (
+          <button
+            onClick={() => change('time', '')}
+            style={{
+              background: 'none',
+              border: 'none',
+              color: '#4caf50',
+              cursor: 'pointer',
+              fontSize: '0.85rem',
+              marginLeft: '0.5rem',
+              padding: '0.25rem',
+            }}
+            title="Clear time filter"
+          >
+            ✕
+          </button>
+        )}
         <select value={filters.sort} onChange={(e) => change('sort', e.target.value)}>
           <option value="start_date">Soonest</option>
           <option value="-start_date">Latest start</option>

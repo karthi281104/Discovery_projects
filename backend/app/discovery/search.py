@@ -1,15 +1,18 @@
 """Autonomous search agent discovering events via SearXNG with smart combinator and queue management."""
+import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import itertools
 import logging
+import os
 import re
+import time
 from typing import Any, Optional
 from urllib.parse import urlparse
 import uuid
 
 import httpx
-from sqlalchemy import Date, cast, func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -66,11 +69,12 @@ ORGANIZER_KEYWORDS = [
     "Community",
 ]
 
-TIME_MARKERS = [
-    "upcoming",
-    "2026",
-    "registration",
-]
+# Dynamic time markers — always use the current and next year
+def _get_time_markers() -> list[str]:
+    current_year = datetime.now(timezone.utc).year
+    return ["upcoming", str(current_year), str(current_year + 1), "registration"]
+
+TIME_MARKERS = _get_time_markers()
 
 NON_EVENT_EXTENSIONS = {
     ".pdf", ".zip", ".tar", ".gz", ".png", ".jpg", ".jpeg", ".gif",
@@ -84,6 +88,15 @@ AUTH_WALL_PATTERNS = [
     r"/wp-admin", r"/cart\b", r"/checkout\b", r"/password\b",
     r"/privacy-policy\b", r"/terms-of-service\b"
 ]
+
+# Domains to skip — generic aggregators, social media, and non-event domains
+BLOCKED_SEARCH_DOMAINS = {
+    "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "youtube.com", "linkedin.com", "quora.com", "reddit.com",
+    "wikipedia.org", "wikimedia.org", "amazon.in", "amazon.com",
+    "flipkart.com", "snapdeal.com", "olx.com", "justdial.com",
+    "practo.com", "naukri.com", "indeed.com", "glassdoor.com",
+}
 
 
 @dataclass(frozen=True)
@@ -111,9 +124,6 @@ def is_valid_event_url(url: str | None) -> bool:
         return False
 
     domain = parsed.netloc.lower()
-    blocked_domains = ("youtube.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com")
-    if any(domain.endswith(b) for b in blocked_domains):
-        return False
 
     path_lower = parsed.path.lower()
 
@@ -134,35 +144,45 @@ def generate_autonomous_queries(max_queries: int = 50) -> list[QuerySpecificatio
     """
     Autonomous Query Combinator:
     Combines locations, categories, languages, organizer keywords, and time markers.
+    Uses clean unquoted queries targeting current & upcoming year for high search recall.
     """
     specs: list[QuerySpecification] = []
+    now_utc = datetime.now(timezone.utc)
+    current_year = now_utc.year
+    next_year = current_year + 1
+    # In late Nov/Dec, prioritize next_year alongside current_year
+    primary_years = [str(next_year), str(current_year)] if now_utc.month >= 11 else [str(current_year), str(next_year)]
 
-    # 1. English: Region + Category + Time markers
-    for cat in CATEGORIES_EN[:4]:
-        query_str = f'"{cat}" "Tamil Nadu" 2026 registration'
-        specs.append(QuerySpecification(query_str, language="en", category=cat, location_target="Tamil Nadu"))
+    # 1. English: Region + Category + Year (clean unquoted queries for high recall)
+    for yr in primary_years:
+        for cat in CATEGORIES_EN:
+            query_str = f"{cat} Tamil Nadu {yr} registration"
+            specs.append(QuerySpecification(query_str, language="en", category=cat, location_target="Tamil Nadu"))
 
-    for loc, cat in itertools.product(LOCATIONS[:3], CATEGORIES_EN[:3]):
-        query_str = f'"{cat}" "{loc}" 2026 registration'
-        specs.append(QuerySpecification(query_str, language="en", category=cat, location_target=loc))
+    # 2. Tamil: Specific event types & Tamil category terms (placed early so both en & ta appear in small caps)
+    for yr in primary_years:
+        for ta_term in CATEGORIES_TA:
+            query_str = f"தமிழ்நாடு {ta_term} {yr}"
+            specs.append(QuerySpecification(query_str, language="ta", category=ta_term, location_target="Tamil Nadu"))
 
-    # 2. Tamil: Specific event types & Tamil category terms
-    for ta_term in CATEGORIES_TA:
-        query_str = f"தமிழ்நாடு {ta_term} பதிவு 2026"
-        specs.append(QuerySpecification(query_str, language="ta", category=ta_term, location_target="Tamil Nadu"))
-
-    for loc, ta_term in itertools.product(LOCATIONS[:3], CATEGORIES_TA):
-        query_str = f"{ta_term} {loc} 2026 நிகழ்வுகள்"
+    for loc, ta_term in itertools.product(LOCATIONS[:4], CATEGORIES_TA):
+        query_str = f"{ta_term} {loc} {primary_years[0]} நிகழ்வுகள்"
         specs.append(QuerySpecification(query_str, language="ta", category=ta_term, location_target=loc))
 
-    # 3. Additional English: Location + Category + Time markers
-    for loc, cat in itertools.product(LOCATIONS, CATEGORIES_EN):
-        query_str = f'"{cat}" "{loc}" 2026 registration'
-        specs.append(QuerySpecification(query_str, language="en", category=cat, location_target=loc))
+    # 3. English: City + Category + Year
+    for yr in primary_years:
+        for loc, cat in itertools.product(LOCATIONS[:5], CATEGORIES_EN[:5]):
+            query_str = f"{cat} {loc} {yr}"
+            specs.append(QuerySpecification(query_str, language="en", category=cat, location_target=loc))
 
     # 4. English: Organizer + Category + Location
-    for org, cat, loc in itertools.product(ORGANIZER_KEYWORDS[:3], CATEGORIES_EN[:4], LOCATIONS[:4]):
-        query_str = f"{org} {cat} {loc} 2026"
+    for org, cat, loc in itertools.product(ORGANIZER_KEYWORDS[:4], CATEGORIES_EN[:4], LOCATIONS[:4]):
+        query_str = f"{org} {cat} {loc} {primary_years[0]}"
+        specs.append(QuerySpecification(query_str, language="en", category=cat, location_target=loc))
+
+    # 5. Remaining Location + Category combinations
+    for loc, cat in itertools.product(LOCATIONS, CATEGORIES_EN):
+        query_str = f"upcoming {cat} {loc} {primary_years[0]}"
         specs.append(QuerySpecification(query_str, language="en", category=cat, location_target=loc))
 
     # Deduplicate while preserving order
@@ -195,6 +215,86 @@ def build_queries(
     return list(dict.fromkeys(filtered))
 
 
+_SEARXNG_UNAVAILABLE_UNTIL: dict[str, float] = {}
+_CIRCUIT_COOLDOWN_SECONDS = 60.0
+
+
+def _candidate_searxng_endpoints(base_url: str) -> list[str]:
+    clean = base_url.rstrip("/")
+    endpoints = [f"{clean}/search"]
+    in_docker = os.path.exists("/.dockerenv")
+    if "searxng:8080" in clean and not in_docker:
+        endpoints.append("http://localhost:8080/search")
+    elif "localhost:8080" in clean and in_docker:
+        endpoints.append("http://searxng:8080/search")
+    return endpoints
+
+
+async def _search_duckduckgo_fallback(query: str, max_results: int = 10, timeout: float = 10.0) -> list[dict[str, Any]]:
+    """Open-source zero-key fallback search via `ddgs` (with HTML fallback) when SearXNG is unreachable."""
+    def _run_ddgs() -> list[dict[str, Any]]:
+        from ddgs import DDGS
+        raw = DDGS(timeout=int(min(timeout, 8))).text(query, max_results=max_results, backend="auto")
+        out: list[dict[str, Any]] = []
+        for r in raw or []:
+            href = (r.get("href") or r.get("url") or "").strip()
+            if not href:
+                continue
+            out.append({
+                "url": href,
+                "title": r.get("title", ""),
+                "content": r.get("body", "") or r.get("snippet", ""),
+                "score": 0.6,
+            })
+        return out
+
+    try:
+        results = await asyncio.wait_for(asyncio.to_thread(_run_ddgs), timeout=min(timeout, 10.0))
+        if results:
+            logger.info("DDGS fallback query='%s' returned %d results", query, len(results))
+            return results
+    except Exception as exc:
+        logger.debug("DDGS fallback failed for '%s': %s", query, exc)
+
+    try:
+        from bs4 import BeautifulSoup
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=3.0), follow_redirects=True) as client:
+            resp = await client.post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": query},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    "Referer": "https://html.duckduckgo.com/",
+                },
+            )
+            if resp.status_code != 200:
+                return []
+            soup = BeautifulSoup(resp.text, "html.parser")
+            results: list[dict[str, Any]] = []
+            for res in soup.select(".result")[:max_results]:
+                a_tag = res.select_one("a.result__a")
+                snippet_tag = res.select_one(".result__snippet")
+                if not a_tag or not a_tag.get("href"):
+                    continue
+                href = str(a_tag["href"]).strip()
+                if "uddg=" in href:
+                    from urllib.parse import parse_qs, unquote
+                    qs = parse_qs(urlparse(href).query)
+                    if "uddg" in qs and qs["uddg"]:
+                        href = unquote(qs["uddg"][0])
+                results.append({
+                    "url": href,
+                    "title": a_tag.get_text(strip=True),
+                    "content": snippet_tag.get_text(strip=True) if snippet_tag else "",
+                    "score": 0.5,
+                })
+            logger.info("DuckDuckGo HTML fallback query='%s' returned %d results", query, len(results))
+            return results
+    except Exception as exc:
+        logger.debug("DuckDuckGo HTML fallback failed for '%s': %s", query, exc)
+        return []
+
+
 async def search_searxng(
     base_url: str,
     query: str,
@@ -205,31 +305,45 @@ async def search_searxng(
 ) -> list[SearchHit]:
     """
     SearXNG API Client:
-    Makes async request to SearXNG search API, canonicalizes URLs, and drops non-event targets.
+    Makes async request to SearXNG search API (with localhost/container & DDG fallback),
+    canonicalizes URLs, and drops non-event targets.
     """
-    endpoint = base_url.rstrip("/") + "/search"
+    endpoints = _candidate_searxng_endpoints(base_url)
+
     params = {
         "q": query,
         "format": "json",
         "pageno": page,
         "categories": "general",
     }
+    payload: dict[str, Any] | None = None
+    now_mono = time.monotonic()
+
+    for endpoint in endpoints:
+        if now_mono < _SEARXNG_UNAVAILABLE_UNTIL.get(endpoint, 0.0):
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=2.0), follow_redirects=True) as client:
+                response = await client.get(
+                    endpoint,
+                    params=params,
+                    headers={"User-Agent": settings.discovery_user_agent},
+                )
+                response.raise_for_status()
+                payload = response.json()
+                _SEARXNG_UNAVAILABLE_UNTIL.pop(endpoint, None)
+                break
+        except Exception as exc:
+            _SEARXNG_UNAVAILABLE_UNTIL[endpoint] = time.monotonic() + _CIRCUIT_COOLDOWN_SECONDS
+            logger.warning("SearXNG search error for '%s' (endpoint %s): %s", query, endpoint, exc)
+            continue
+
+    raw_items = (payload or {}).get("results", [])
+    if payload is None:
+        raw_items = await _search_duckduckgo_fallback(query, max_results=results, timeout=timeout)
+
     hits: list[SearchHit] = []
-
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            response = await client.get(
-                endpoint,
-                params=params,
-                headers={"User-Agent": settings.discovery_user_agent},
-            )
-            response.raise_for_status()
-            payload = response.json()
-    except Exception as exc:
-        logger.warning("SearXNG search error for '%s' (endpoint %s): %s", query, endpoint, exc)
-        return []
-
-    for item in payload.get("results", [])[:results]:
+    for item in raw_items[:results]:
         raw_url = item.get("url")
         if not is_valid_event_url(raw_url):
             continue
@@ -279,27 +393,34 @@ async def execute_autonomous_search(
     and inserts new candidate canonical URLs into discovered_urls queue.
     """
     target_url = base_url or settings.searxng_url or settings.discovery_search_url or "http://searxng:8080"
-    specs = generate_autonomous_queries(max_queries=max_queries)
-    today = datetime.now(timezone.utc).date()
+    specs = generate_autonomous_queries(max_queries=max(max_queries * 3, 40))
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_end = today_start + timedelta(days=1)
 
     total_queries_run = 0
     total_results_found = 0
     total_new_urls = 0
 
     for spec in specs:
+        if total_queries_run >= max_queries:
+            break
         now = datetime.now(timezone.utc)
+        # Find the next page not yet run today (up to page 3)
         page_num = 1
-
-        # Prevent duplicate searches within the same calendar day
-        existing_run = db.scalar(
-            select(SearchQueryExecution.id).where(
-                SearchQueryExecution.query_text == spec.query_text,
-                SearchQueryExecution.page_number == page_num,
-                cast(SearchQueryExecution.executed_at, Date) == today,
+        while page_num <= 3:
+            existing_run = db.scalar(
+                select(SearchQueryExecution.id).where(
+                    SearchQueryExecution.query_text == spec.query_text,
+                    SearchQueryExecution.page_number == page_num,
+                    SearchQueryExecution.executed_at >= today_start,
+                    SearchQueryExecution.executed_at < today_end,
+                )
             )
-        )
-        if existing_run:
-            logger.debug("Search query already executed today, skipping: %s", spec.query_text)
+            if not existing_run:
+                break
+            page_num += 1
+        if page_num > 3:
+            logger.debug("Search query exhausted today (pages 1-3), skipping: %s", spec.query_text)
             continue
 
         hits = await search_searxng(
@@ -335,7 +456,7 @@ async def execute_autonomous_search(
                 new_urls_in_query += 1
                 total_new_urls += 1
 
-        # Log query execution
+        # Log query execution (committed once after the loop to avoid partial persistence)
         yield_score = (new_urls_in_query / len(hits)) if hits else 0.0
         log_entry = SearchQueryExecution(
             id=uuid.uuid4(),
@@ -350,7 +471,8 @@ async def execute_autonomous_search(
             executed_at=now,
         )
         db.add(log_entry)
-        db.commit()
+
+    db.commit()
 
     return {
         "queries_executed": total_queries_run,
@@ -417,17 +539,28 @@ async def run_search_campaign(
                 db.flush()
                 campaign.sources_discovered += 1
             discovered_sources[canonical] = source
-            d_url.fetch_status = "fetched"
-            d_url.fetched_at = datetime.now(timezone.utc)
+            # Mark as fetched only after run_discovery_for_source actually fetches it below
+            d_url.fetch_status = "pending"
+            d_url.fetched_at = None
             db.commit()
 
-        # Ingest from newly discovered sources
+        # Ingest from newly discovered sources and update DiscoveredUrl fetch_status
         from app.discovery.service import run_discovery_for_source
-        for source in discovered_sources.values():
+        url_map = {d.canonical_url: d for d in pending_urls}
+        for canonical, source in discovered_sources.items():
+            d_url = url_map.get(canonical)
             try:
-                await run_discovery_for_source(db, source.id, fetcher)
+                run = await run_discovery_for_source(db, source.id, fetcher)
+                if d_url:
+                    d_url.fetch_status = "fetched" if run.status in ("success", "partial") else "failed"
+                    d_url.fetched_at = datetime.now(timezone.utc)
+                    db.commit()
             except Exception as e:
                 logger.debug("Source discovery run skipped for %s: %s", source.base_url, e)
+                if d_url:
+                    d_url.fetch_status = "failed"
+                    d_url.fetched_at = datetime.now(timezone.utc)
+                    db.commit()
 
         campaign.status = "success"
 
@@ -445,9 +578,6 @@ async def run_search_campaign(
     return campaign
 
 
-BLOCKED_SEARCH_DOMAINS = (
-    "youtube.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com"
-)
 IGNORED_SEARCH_EXTENSIONS = (
     ".pdf", ".docx", ".xlsx", ".zip", ".jpg", ".png", ".svg"
 )
@@ -472,15 +602,14 @@ class AutonomousSearchEngine:
             "categories": "general",
             "pageno": page,
         }
-        endpoints_to_try = [f"{self.base_url}/search"]
-        if "searxng:8080" in self.base_url:
-            endpoints_to_try.append("http://localhost:8080/search")
-        elif "localhost:8080" in self.base_url:
-            endpoints_to_try.append("http://searxng:8080/search")
+        endpoints_to_try = _candidate_searxng_endpoints(self.base_url)
+        now_mono = time.monotonic()
 
         for endpoint in endpoints_to_try:
+            if now_mono < _SEARXNG_UNAVAILABLE_UNTIL.get(endpoint, 0.0):
+                continue
             try:
-                async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=2.0), follow_redirects=True) as client:
                     response = await client.get(
                         endpoint,
                         params=params,
@@ -492,14 +621,16 @@ class AutonomousSearchEngine:
 
                     data = response.json()
                     raw_results = data.get("results", [])
+                    _SEARXNG_UNAVAILABLE_UNTIL.pop(endpoint, None)
                     logger.info("SearXNG query='%s' returned %d results", query_text, len(raw_results))
                     return raw_results
             except Exception as e:
+                _SEARXNG_UNAVAILABLE_UNTIL[endpoint] = time.monotonic() + _CIRCUIT_COOLDOWN_SECONDS
                 logger.debug("SearXNG endpoint %s failed for query '%s': %s", endpoint, query_text, e)
                 continue
 
-        logger.error("SearXNG connection error for query '%s'", query_text)
-        return []
+        logger.debug("SearXNG unavailable for query '%s'; using DDGS fallback", query_text)
+        return await _search_duckduckgo_fallback(query_text)
 
     def filter_and_canonicalize(
         self,
@@ -508,21 +639,27 @@ class AutonomousSearchEngine:
     ) -> list[dict[str, Any]]:
         clean_candidates = []
         existing = existing_urls or set()
+        seen_urls: set[str] = set(existing)
 
         for item in raw_results:
-            url = (item.get("url") or "").strip()
-            if not url or url in existing:
+            raw_url = (item.get("url") or "").strip()
+            if not raw_url or not is_valid_event_url(raw_url):
+                continue
+
+            url = normalize_url(raw_url)
+            if not url or url in seen_urls or not is_valid_event_url(url):
                 continue
 
             parsed = urlparse(url)
             domain = parsed.netloc.lower()
 
-            if any(domain.endswith(b) for b in BLOCKED_SEARCH_DOMAINS):
+            if any(domain == b or domain.endswith(f".{b}") for b in BLOCKED_SEARCH_DOMAINS):
                 continue
 
             if parsed.path.lower().endswith(IGNORED_SEARCH_EXTENSIONS):
                 continue
 
+            seen_urls.add(url)
             clean_candidates.append({
                 "url": url,
                 "domain": domain,

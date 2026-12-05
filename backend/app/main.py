@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -46,7 +47,41 @@ async def lifespan(app: FastAPI):
         logger.error("Failed to initialize admin account during application startup: %s", exc)
         if settings.app_env.lower() == "production":
             raise RuntimeError(f"Startup initialization failed in production: {exc}") from exc
-    yield
+    bg_task: asyncio.Task | None = None
+    if (
+        settings.embedded_worker_enabled
+        and settings.discovery_enabled
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        async def _realtime_discovery_loop() -> None:
+            from app.worker import DiscoveryWorker
+            worker = DiscoveryWorker()
+            await asyncio.sleep(5)
+            interval_secs = max(60, settings.embedded_worker_interval_minutes * 60)
+            while True:
+                try:
+                    await worker.execute_cycle()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as loop_exc:
+                    logger.warning("Background discovery cycle failed: %s", loop_exc)
+                await asyncio.sleep(interval_secs)
+
+        bg_task = asyncio.create_task(_realtime_discovery_loop())
+        logger.info(
+            "Started embedded real-time discovery loop (interval=%dm).",
+            settings.embedded_worker_interval_minutes,
+        )
+
+    try:
+        yield
+    finally:
+        if bg_task is not None:
+            bg_task.cancel()
+            try:
+                await bg_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(

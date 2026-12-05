@@ -187,3 +187,48 @@ export const getAdminPublishedEvents = (limit = 50) =>
 
 export const getAdminEventSources = (eventId: string | number) =>
   adminRequest<EventSource[]>(`/admin/discovery/events/${eventId}/sources`)
+
+export const bulkAdminEventAction = (
+  eventIds: Array<string | number>,
+  action: 'publish' | 'reject' | 'draft' | 'cancel' | 'feature' | 'unfeature' | 'delete' | 'assign_category',
+  categoryId?: number | null,
+) =>
+  adminRequest<{ action: string; requested: number; succeeded: number; failed: Array<{ id: number; error: string }> }>(
+    '/admin/events/bulk-action',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        event_ids: eventIds.map(Number),
+        action,
+        category_id: categoryId ?? null,
+      }),
+    },
+  )
+
+export const autoCategorizeAdminEvents = () =>
+  adminRequest<{ checked: number; categorized: number }>('/admin/events/auto-categorize', {
+    method: 'POST',
+  })
+
+export const changeAdminEventStatus = (id: string | number, status: string) =>
+  adminRequest<Event>(`/admin/events/${id}/status?status=${encodeURIComponent(status)}`, {
+    method: 'PATCH',
+  })
+
+export const verifyAdminLocation = (id: string | number) =>
+  adminRequest<Location>(`/admin/locations/${id}/verify`, { method: 'PATCH' })
+
+export const toggleAdminLocation = (id: string | number) =>
+  adminRequest<Location>(`/admin/locations/${id}/toggle`, { method: 'PATCH' })
+
+export const getAdminLifecycleDiagnostics = () =>
+  adminRequest<Record<string, number>>('/admin/discovery/lifecycle/diagnostics')
+
+export const runAdminLifecycleReconcile = (dryRun = true) =>
+  adminRequest<{ total_events: number; corrections_count: number; applied: boolean; corrections: Array<Record<string, unknown>> }>(
+    `/admin/discovery/lifecycle/reconcile?dry_run=${dryRun}`,
+    { method: 'POST' },
+  )
+
+export const getAdminUrlQueueStats = () =>
+  adminRequest<{ pending: number; fetched: number; failed: number; total: number }>('/admin/discovery/queue-stats')

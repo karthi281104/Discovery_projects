@@ -115,13 +115,13 @@ def find_matching_event(
 
     # Check Event by registration_url or official_website
     if canonical_registration_url:
-        stmt = select(Event).where(
-            or_(
-                Event.registration_url == canonical_registration_url,
-                Event.ticket_url == canonical_registration_url,
-                Event.official_website == (canonical_url or ""),
-            )
-        )
+        url_clauses = [
+            Event.registration_url == canonical_registration_url,
+            Event.ticket_url == canonical_registration_url,
+        ]
+        if canonical_url:
+            url_clauses.append(Event.official_website == canonical_url)
+        stmt = select(Event).where(or_(*url_clauses))
         matched = db.scalar(stmt)
         if matched:
             return matched
@@ -136,21 +136,25 @@ def find_matching_event(
             Event.start_date >= start_window,
             Event.start_date <= end_window,
         )
-        if city and city.strip():
-            query = query.where(func.lower(Event.city) == city.strip().lower())
+    else:
+        # Without a date, match on title + city only (limited to avoid full table scan)
+        query = select(Event).limit(100)
 
-        candidate_events = db.scalars(query).all()
-        norm_candidate_title = normalize_title_for_comparison(title)
+    if city and city.strip():
+        query = query.where(func.lower(Event.city) == city.strip().lower())
 
-        for candidate in candidate_events:
-            norm_existing_title = normalize_title_for_comparison(candidate.title)
-            # Exact title match on the same day window
-            if norm_candidate_title == norm_existing_title:
-                return candidate
+    candidate_events = db.scalars(query).all()
+    norm_candidate_title = normalize_title_for_comparison(title)
 
-            # Fuzzy title similarity via rapidfuzz token_sort_ratio
-            score = fuzz.token_sort_ratio(title, candidate.title)
-            if score >= 85:
-                return candidate
+    for candidate in candidate_events:
+        norm_existing_title = normalize_title_for_comparison(candidate.title)
+        # Exact title match
+        if norm_candidate_title == norm_existing_title:
+            return candidate
+
+        # Fuzzy title similarity via rapidfuzz token_sort_ratio
+        score = fuzz.token_sort_ratio(title, candidate.title)
+        if score >= 85:
+            return candidate
 
     return None

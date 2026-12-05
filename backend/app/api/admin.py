@@ -9,12 +9,15 @@ from app.db.dependencies import get_db
 from app.models import AdminUser, Category, Event, Location
 from app.schemas import (
     AdminMetrics,
+    BulkEventActionRequest,
+    BulkEventActionResponse,
     CategoryCreate,
     CategoryRead,
     CategoryUpdate,
     EventCreate,
     EventList,
     EventRead,
+    EventStatus,
     EventUpdate,
     LocationCreate,
     LocationRead,
@@ -23,6 +26,8 @@ from app.schemas import (
     TokenResponse,
 )
 from app.services import (
+    auto_categorize_events,
+    bulk_event_action,
     create_category,
     create_event,
     create_location,
@@ -156,6 +161,30 @@ def unfeature_event(event_id: int, db: Session = Depends(get_db), _: AdminUser =
     return toggle_event_feature(db, event_id, explicit_state=False)
 
 
+@router.patch("/events/{event_id}/status", response_model=EventRead)
+def change_event_status(
+    event_id: int,
+    target_status: EventStatus = Query(..., alias="status"),
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(auth),
+):
+    return set_event_status(db, event_id, target_status)
+
+
+@router.post("/events/bulk-action", response_model=BulkEventActionResponse)
+def run_bulk_event_action(
+    data: BulkEventActionRequest,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(auth),
+):
+    return bulk_event_action(db, data.event_ids, data.action, category_id=data.category_id)
+
+
+@router.post("/events/auto-categorize")
+def run_auto_categorize(db: Session = Depends(get_db), _: AdminUser = Depends(auth)) -> dict[str, int]:
+    return auto_categorize_events(db)
+
+
 # ==========================================
 # Category Administration
 # ==========================================
@@ -224,6 +253,28 @@ def get_location_detail(location_id: int, db: Session = Depends(get_db), _: Admi
 @router.put("/locations/{location_id}", response_model=LocationRead)
 def edit_location(location_id: int, data: LocationUpdate, db: Session = Depends(get_db), _: AdminUser = Depends(auth)):
     return update_location(db, location_id, data)
+
+
+@router.patch("/locations/{location_id}/verify", response_model=LocationRead)
+def toggle_verify_location(location_id: int, db: Session = Depends(get_db), _: AdminUser = Depends(auth)):
+    item = db.get(Location, location_id)
+    if not item:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Location not found")
+    item.is_verified_venue = not item.is_verified_venue
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.patch("/locations/{location_id}/toggle", response_model=LocationRead)
+def toggle_active_location(location_id: int, db: Session = Depends(get_db), _: AdminUser = Depends(auth)):
+    item = db.get(Location, location_id)
+    if not item:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Location not found")
+    item.is_active = not item.is_active
+    db.commit()
+    db.refresh(item)
+    return item
 
 
 @router.delete("/locations/{location_id}", status_code=204)

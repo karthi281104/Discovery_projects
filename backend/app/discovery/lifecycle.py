@@ -12,6 +12,10 @@ logger = logging.getLogger(__name__)
 
 KOLKATA_TZ = ZoneInfo("Asia/Kolkata")
 DEFAULT_DURATION_HOURS = 4
+# When no explicit end_date is given, assume events run through end of day
+# For events that have a timed start (not date-only), apply a minimum visibility
+# window so they don't expire the same day they start.
+DEFAULT_TIMED_EVENT_VISIBILITY_DAYS = 1
 
 
 def is_date_only_timestamp(dt: datetime) -> bool:
@@ -37,11 +41,11 @@ def get_effective_end_date(
 
     Rules:
     - If explicit end_date exists:
-      - If it is date-only (or marked date-only), lasts through the entire local calendar day (23:59:59.999999 IST).
-      - If timed, uses the exact end_date.
+      - If is_date_only is True: lasts through the entire local calendar day (23:59:59.999999 IST).
+      - Otherwise: uses the exact end_date.
     - If end_date is missing:
-      - If date-only, lasts through the entire local calendar day of start_date (23:59:59.999999 IST).
-      - If timed one-day event, applies a default duration policy (start_date + default_duration_hours).
+      - If is_date_only is True: lasts through the entire local calendar day of start_date.
+      - Otherwise: applies default duration (start_date + default_duration_hours).
     """
     if start_date.tzinfo is None:
         start_date = start_date.replace(tzinfo=timezone.utc)
@@ -50,20 +54,20 @@ def get_effective_end_date(
         if end_date.tzinfo is None:
             end_date = end_date.replace(tzinfo=timezone.utc)
 
-        # Check if end_date represents a date-only boundary
-        if is_date_only or is_date_only_timestamp(end_date):
+        # Only apply date-only end-of-day logic when is_date_only is explicitly True.
+        if is_date_only:
             kolkata_end = end_date.astimezone(KOLKATA_TZ)
             end_of_day_kolkata = kolkata_end.replace(hour=23, minute=59, second=59, microsecond=999999)
             return end_of_day_kolkata.astimezone(timezone.utc)
         return end_date
 
-    # end_date is None
-    if is_date_only or is_date_only_timestamp(start_date):
+    # end_date is None — apply default duration policy for timed events,
+    # or end-of-day for explicitly date-only events.
+    if is_date_only:
         kolkata_start = start_date.astimezone(KOLKATA_TZ)
         end_of_day_kolkata = kolkata_start.replace(hour=23, minute=59, second=59, microsecond=999999)
         return end_of_day_kolkata.astimezone(timezone.utc)
 
-    # Timed one-day event without end_date: apply default duration policy
     return start_date + timedelta(hours=default_duration_hours)
 
 
@@ -95,11 +99,10 @@ def classify_event_lifecycle(
     if start.tzinfo is None:
         start = start.replace(tzinfo=timezone.utc)
 
-    # Check tags or attributes for date-only indicator
+    # Check tags for date-only indicator. Rely on explicit tag rather than
+    # inferring from timestamp, which can be flaky around midnight boundaries.
     is_date_only = False
     if isinstance(event.tags, list) and "date_only" in event.tags:
-        is_date_only = True
-    elif is_date_only_timestamp(start):
         is_date_only = True
 
     effective_end = get_effective_end_date(
@@ -201,7 +204,7 @@ def reconcile_event_lifecycle(
         if start.tzinfo is None:
             start = start.replace(tzinfo=timezone.utc)
 
-        is_date_only = "date_only" in (ev.tags or []) or is_date_only_timestamp(start)
+        is_date_only = "date_only" in (ev.tags or [])
         effective_end = get_effective_end_date(
             start,
             ev.end_date or ev.ends_at,
@@ -317,7 +320,7 @@ def compute_database_diagnostics(db: Session, as_of: Optional[datetime] = None) 
             start_utc = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
             end_utc = end if (end and end.tzinfo) else (end.replace(tzinfo=timezone.utc) if end else None)
 
-            is_date_only = "date_only" in (ev.tags or []) or is_date_only_timestamp(start_utc)
+            is_date_only = "date_only" in (ev.tags or [])
             effective_end = get_effective_end_date(start_utc, end_utc, is_date_only=is_date_only)
 
             if as_of < start_utc:
@@ -421,13 +424,20 @@ def handle_duplicate_event_update(
     # 3. If any field changed, write field diff into update_history and update event record
     if changes:
         history = list(existing_event.update_history or [])
-        primary_field = list(changes.keys())[0]
+        if len(changes) == 1:
+            single_key = next(iter(changes))
+            old_val: Any = changes[single_key]["old"]
+            new_val: Any = changes[single_key]["new"]
+        else:
+            old_val = {k: v["old"] for k, v in changes.items()}
+            new_val = {k: v["new"] for k, v in changes.items()}
+
         diff_entry = {
             "timestamp": as_of.isoformat(),
             "source_url": new_source_url or existing_event.original_source_url,
-            "field": primary_field,
-            "old_value": changes[primary_field]["old"],
-            "new_value": changes[primary_field]["new"],
+            "field": ", ".join(sorted(changes.keys())),
+            "old_value": old_val,
+            "new_value": new_val,
             "changes": changes,
         }
         history.append(diff_entry)
