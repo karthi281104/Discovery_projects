@@ -30,10 +30,15 @@ def upgrade():
     )
     op.create_index("ix_search_query_executions_query_text", "search_query_executions", ["query_text"])
     op.create_index("ix_search_query_executions_executed_at", "search_query_executions", ["executed_at"])
+    execution_day = (
+        "CAST(executed_at AT TIME ZONE 'UTC' AS DATE)"
+        if op.get_bind().dialect.name == "postgresql"
+        else "CAST(executed_at AS DATE)"
+    )
     op.create_index(
         "uq_search_query_exec_day",
         "search_query_executions",
-        ["query_text", "page_number", sa.text("CAST(executed_at AS DATE)")],
+        ["query_text", "page_number", sa.text(execution_day)],
         unique=True,
     )
 
@@ -83,4 +88,3 @@ def downgrade():
 
     op.drop_table("discovered_urls")
     op.drop_table("search_query_executions")
-

@@ -147,6 +147,15 @@ def test_postgres_fresh_installation_upgrade_downgrade():
         loc_cols = {c["name"] for c in inspector.get_columns("locations")}
         assert {"id", "name", "city", "district", "state", "address", "is_active", "is_verified_venue"} <= loc_cols
 
+        with engine.connect() as conn:
+            execution_day_index = conn.scalar(text("""
+                SELECT indexdef
+                FROM pg_indexes
+                WHERE schemaname = current_schema()
+                  AND indexname = 'uq_search_query_exec_day'
+            """))
+        assert "AT TIME ZONE 'UTC'" in execution_day_index
+
         event_cols = {c["name"] for c in inspector.get_columns("events")}
         expected_event_cols = {
             "id", "title", "slug", "short_description", "description",
