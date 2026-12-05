@@ -16,8 +16,29 @@ import type {
   SearchCampaign,
 } from './types'
 
+let inMemoryCsrfToken: string | null = null
+
+const readCookie = (name: string): string | null => {
+  if (typeof document === 'undefined' || !document.cookie) return null
+  const prefix = `${name}=`
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length))
+    }
+  }
+  return null
+}
+
+export const clearAdminAuthState = () => {
+  inMemoryCsrfToken = null
+}
+
+export const getCsrfToken = (): string | null => inMemoryCsrfToken || readCookie('csrf_token')
+
 const request = async <T>(path: string, options?: RequestInit): Promise<T> => {
   const response = await fetch(`/api/v1${path}`, {
+    credentials: 'include',
     ...options,
     headers: {
       'Content-Type': 'application/json',
@@ -25,6 +46,9 @@ const request = async <T>(path: string, options?: RequestInit): Promise<T> => {
     },
   })
   if (!response.ok) {
+    if (response.status === 401) {
+      inMemoryCsrfToken = null
+    }
     const body = (await response.json().catch(() => null)) as { detail?: string | { detail?: string } } | null
     const detail = typeof body?.detail === 'string' ? body.detail : 'Request failed'
     throw new Error(`${detail} (${response.status})`)
@@ -51,19 +75,57 @@ export const getUpcomingEvents = () => request<Event[]>('/events/upcoming')
 export type AdminEventInput = Partial<Omit<Event, 'id' | 'category' | 'location' | 'created_at' | 'updated_at'>> &
   Pick<Event, 'title' | 'description' | 'organizer_name' | 'event_type' | 'mode' | 'start_date' | 'registration_url'>
 
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
 const adminRequest = <T>(path: string, options: RequestInit = {}) => {
-  const token = localStorage.getItem('admin_token')
+  const method = (options.method || 'GET').toUpperCase()
+  const csrfToken = MUTATING_METHODS.has(method) ? getCsrfToken() : null
   return request<T>(path, {
     ...options,
-    headers: { Authorization: `Bearer ${token}`, ...(options.headers ?? {}) },
+    headers: {
+      ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+      ...(options.headers ?? {}),
+    },
   })
 }
 
-export const adminLogin = (email: string, password: string) =>
-  request<{ access_token: string; token_type: string }>('/admin/login', {
+export const adminLogin = async (email: string, password: string) => {
+  const result = await request<{
+    access_token: string
+    token_type: string
+    csrf_token?: string
+    expires_at?: string
+    email?: string
+  }>('/admin/login', {
     method: 'POST',
     body: JSON.stringify({ email, password }),
   })
+  if (result?.csrf_token) {
+    inMemoryCsrfToken = result.csrf_token
+  }
+  return result
+}
+
+export const adminLogout = async () => {
+  try {
+    await adminRequest<{ status: string }>('/admin/logout', { method: 'POST' })
+  } finally {
+    inMemoryCsrfToken = null
+  }
+}
+
+export const getAdminSession = async () => {
+  const session = await adminRequest<{
+    email: string
+    is_active: boolean
+    authenticated: boolean
+    csrf_token?: string
+  }>('/admin/me')
+  if (session?.csrf_token) {
+    inMemoryCsrfToken = session.csrf_token
+  }
+  return session
+}
 
 export const getAdminMetrics = () => adminRequest<AdminMetrics>('/admin/metrics')
 

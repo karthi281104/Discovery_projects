@@ -1,102 +1,306 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16.8-alpine
     container_name: tamil-event-discovery-db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-event_discovery}
-      POSTGRES_USER: ${POSTGRES_USER:-event_discovery}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-event_discovery} -d ${POSTGRES_DB:-event_discovery}"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER must be set} -d ${POSTGRES_DB:?POSTGRES_DB must be set}"]
+      interval: 10s
       timeout: 5s
       retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
 
   searxng:
-    image: searxng/searxng:latest
+    image: searxng/searxng:2026.11.26-b5605b8f2
     container_name: discovery_searxng
     restart: unless-stopped
-    ports:
-      - "8080:8080"
     volumes:
-      - ./searxng:/etc/searxng:rw
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
-      - SEARXNG_BASE_URL=http://localhost:8080/
-      - UWSGI_WORKERS=4
+      - SEARXNG_BASE_URL=http://searxng:8080/
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-${SECRET_KEY:?SECRET_KEY must be set}}
+      - UWSGI_WORKERS=2
       - UWSGI_THREADS=4
+    networks:
+      - backend_internal
+      - crawler_egress
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.6.7
     container_name: discovery_ollama
     restart: unless-stopped
-    ports:
-      - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    networks:
+      - backend_internal
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2048M
+
+  migrate:
+    build: ./backend
+    container_name: tamil-event-discovery-migrate
+    user: "10001:10001"
+    restart: "no"
+    entrypoint: []
+    command: ["sh", "-c", "alembic upgrade head && python seed.py"]
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL must be set}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set}
+    networks:
+      - backend_internal
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
 
   api:
     build: ./backend
     container_name: tamil-event-discovery-api
+    user: "10001:10001"
     restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "metadata.google.internal:127.0.0.1"
+      - "metadata:127.0.0.1"
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-event_discovery}:${POSTGRES_PASSWORD:-change_me_local_only}@db:5432/${POSTGRES_DB:-event_discovery}
-      CORS_ORIGINS: http://localhost:5173
-      SECRET_KEY: ${SECRET_KEY:-replace-with-a-long-random-secret}
-      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me}
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL must be set}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set}
+      EMBEDDED_WORKER_ENABLED: "false"
       DISCOVERY_ENABLED: ${DISCOVERY_ENABLED:-true}
       DISCOVERY_INTERVAL_MINUTES: ${DISCOVERY_INTERVAL_MINUTES:-60}
       DISCOVERY_REQUEST_TIMEOUT: ${DISCOVERY_REQUEST_TIMEOUT:-15}
       DISCOVERY_MAX_PAGES_PER_SOURCE: ${DISCOVERY_MAX_PAGES_PER_SOURCE:-10}
       DISCOVERY_MAX_CONCURRENT_SOURCES: ${DISCOVERY_MAX_CONCURRENT_SOURCES:-3}
       DISCOVERY_USER_AGENT: ${DISCOVERY_USER_AGENT:-TamilEventDiscoveryBot/1.0 (+https://github.com/karthi281104/Discovery_projects)}
+      DISCOVERY_SEARCH_ENABLED: ${DISCOVERY_SEARCH_ENABLED:-false}
+      DISCOVERY_SEARCH_URL: ${DISCOVERY_SEARCH_URL:-http://searxng:8080}
+      DISCOVERY_SEARCH_INTERVAL_MINUTES: ${DISCOVERY_SEARCH_INTERVAL_MINUTES:-360}
+      DISCOVERY_SEARCH_MAX_QUERIES: ${DISCOVERY_SEARCH_MAX_QUERIES:-12}
+      DISCOVERY_SEARCH_RESULTS_PER_QUERY: ${DISCOVERY_SEARCH_RESULTS_PER_QUERY:-10}
+      DISCOVERY_SEARCH_LANGUAGES: ${DISCOVERY_SEARCH_LANGUAGES:-en,ta}
       SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
       OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
-    ports:
-      - "8000:8000"
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct}
+      JWT_ISSUER: ${JWT_ISSUER:-tamil-event-discovery-api}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-tamil-event-discovery-admin}
+      JWT_PREVIOUS_SECRET_KEYS: ${JWT_PREVIOUS_SECRET_KEYS:-}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
+    networks:
+      - backend_internal
+      - app_proxy
+      - crawler_egress
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
 
   worker:
     build: ./backend
     container_name: tamil-event-discovery-worker
+    user: "10001:10001"
     restart: unless-stopped
     command: ["python", "-m", "app.worker"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "metadata.google.internal:127.0.0.1"
+      - "metadata:127.0.0.1"
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-event_discovery}:${POSTGRES_PASSWORD:-change_me_local_only}@db:5432/${POSTGRES_DB:-event_discovery}
-      SECRET_KEY: ${SECRET_KEY:-replace-with-a-long-random-secret}
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL must be set}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD must be set}
       DISCOVERY_ENABLED: ${DISCOVERY_ENABLED:-true}
       DISCOVERY_INTERVAL_MINUTES: ${DISCOVERY_INTERVAL_MINUTES:-60}
       DISCOVERY_REQUEST_TIMEOUT: ${DISCOVERY_REQUEST_TIMEOUT:-15}
       DISCOVERY_MAX_PAGES_PER_SOURCE: ${DISCOVERY_MAX_PAGES_PER_SOURCE:-10}
       DISCOVERY_MAX_CONCURRENT_SOURCES: ${DISCOVERY_MAX_CONCURRENT_SOURCES:-3}
       DISCOVERY_USER_AGENT: ${DISCOVERY_USER_AGENT:-TamilEventDiscoveryBot/1.0 (+https://github.com/karthi281104/Discovery_projects)}
+      DISCOVERY_SEARCH_ENABLED: ${DISCOVERY_SEARCH_ENABLED:-false}
+      DISCOVERY_SEARCH_URL: ${DISCOVERY_SEARCH_URL:-http://searxng:8080}
+      DISCOVERY_SEARCH_INTERVAL_MINUTES: ${DISCOVERY_SEARCH_INTERVAL_MINUTES:-360}
+      DISCOVERY_SEARCH_MAX_QUERIES: ${DISCOVERY_SEARCH_MAX_QUERIES:-12}
+      DISCOVERY_SEARCH_RESULTS_PER_QUERY: ${DISCOVERY_SEARCH_RESULTS_PER_QUERY:-10}
+      DISCOVERY_SEARCH_LANGUAGES: ${DISCOVERY_SEARCH_LANGUAGES:-en,ta}
       SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
       OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct}
+    networks:
+      - backend_internal
+      - crawler_egress
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       api:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'from app.db.session import check_database_connection; assert check_database_connection()' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
 
   web:
     build: ./frontend
     container_name: tamil-event-discovery-web
+    user: "101:101"
     restart: unless-stopped
-    environment:
-      API_PROXY_TARGET: http://api:8000
-    ports:
-      - "5173:5173"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_proxy
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+  proxy:
+    build: ./proxy
+    container_name: tamil-event-discovery-proxy
+    user: "101:101"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${HTTPS_PORT:-443}:8443"
+    volumes:
+      - ${TLS_CERTS_DIR:-./proxy/certs}:/etc/nginx/certs:ro
+    networks:
+      - edge_public
+      - app_proxy
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -kfsS https://127.0.0.1:8443/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+networks:
+  backend_internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  app_proxy:
+    driver: bridge
+    internal: true
+  edge_public:
+    driver: bridge
+  crawler_egress:
+    driver: bridge
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
 
 volumes:
   postgres_data:

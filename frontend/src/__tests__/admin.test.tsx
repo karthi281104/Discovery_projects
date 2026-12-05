@@ -84,7 +84,7 @@ describe('AdminLogin', () => {
 
     await waitFor(() => {
       expect(api.adminLogin).toHaveBeenCalledWith('admin@example.com', 'password123')
-      expect(localStorage.getItem('admin_token')).toBe('fake-jwt-token')
+      expect(localStorage.getItem('admin_token')).toBeNull()
     })
   })
 
@@ -114,7 +114,7 @@ describe('AdminLogin', () => {
 describe('AdminEventForm', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
-    localStorage.setItem('admin_token', 'valid-token')
+    localStorage.clear()
     vi.spyOn(api, 'getAdminCategories').mockResolvedValue(mockCategories)
   })
 
@@ -189,7 +189,7 @@ describe('AdminEventForm', () => {
 describe('AdminDashboard actions', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
-    localStorage.setItem('admin_token', 'valid-token')
+    localStorage.clear()
     vi.spyOn(api, 'getAdminMetrics').mockResolvedValue(mockMetrics)
     vi.spyOn(api, 'getAdminEvents').mockResolvedValue(mockEventList)
     vi.spyOn(api, 'getAdminCategories').mockResolvedValue(mockCategories)

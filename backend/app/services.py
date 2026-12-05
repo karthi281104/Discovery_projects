@@ -7,7 +7,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import AdminUser, Category, Event, Location
+from app.models import AdminUser, Category, Event, EventAuditLog, Location
 from app.schemas import CategoryCreate, CategoryUpdate, EventCreate, EventUpdate, LocationCreate, LocationUpdate
 
 KOLKATA_TZ = ZoneInfo("Asia/Kolkata")
@@ -57,9 +57,9 @@ def list_events(
     query = select(Event)
 
     if published_only:
-        # An event is publicly visible if EITHER flag says published.
         query = query.where(
-            or_(Event.is_published.is_(True), Event.status == "published")
+            Event.status == "published",
+            Event.is_published.is_(True),
         )
     elif status_filter:
         query = query.where(Event.status == status_filter)
@@ -225,7 +225,7 @@ def update_event(db: Session, event_id: int, data: EventUpdate | EventCreate) ->
             validate_event_status_transition(event.status, target_status)
         if target_status == "published":
             values["is_published"] = True
-            if event.validation_outcome in ("needs_review", "rejected", None):
+            if event.validation_outcome in ("needs_review", "quarantined", "rejected", None):
                 values["validation_outcome"] = "manually_published"
             if event.verified_at is None:
                 values["verified_at"] = datetime.now(timezone.utc)
@@ -238,12 +238,23 @@ def update_event(db: Session, event_id: int, data: EventUpdate | EventCreate) ->
             if event.status != "published":
                 validate_event_status_transition(event.status, "published")
             values["status"] = "published"
-            if event.validation_outcome in ("needs_review", "rejected", None):
+            if event.validation_outcome in ("needs_review", "quarantined", "rejected", None):
                 values["validation_outcome"] = "manually_published"
             if event.verified_at is None:
                 values["verified_at"] = datetime.now(timezone.utc)
         elif event.status == "published":
             values["status"] = "draft"
+
+    prev_snapshot = {
+        "title": event.title,
+        "start_date": event.start_date.isoformat() if event.start_date else None,
+        "end_date": event.end_date.isoformat() if event.end_date else None,
+        "venue": event.venue,
+        "city": event.city,
+        "registration_url": event.registration_url,
+        "status": event.status,
+        "is_published": event.is_published,
+    }
 
     for key, value in values.items():
         setattr(event, key, value)
@@ -251,16 +262,46 @@ def update_event(db: Session, event_id: int, data: EventUpdate | EventCreate) ->
     if event.status == "published":
         validate_publish_requirements(event)
 
+    changed_fields: dict[str, dict[str, Any]] = {}
+    new_snapshot = {
+        "title": event.title,
+        "start_date": event.start_date.isoformat() if event.start_date else None,
+        "end_date": event.end_date.isoformat() if event.end_date else None,
+        "venue": event.venue,
+        "city": event.city,
+        "registration_url": event.registration_url,
+        "status": event.status,
+        "is_published": event.is_published,
+    }
+    for field_name, prev_val in prev_snapshot.items():
+        if new_snapshot[field_name] != prev_val:
+            changed_fields[field_name] = {"old": prev_val, "new": new_snapshot[field_name]}
+    if changed_fields:
+        db.add(
+            EventAuditLog(
+                event_id=event.id,
+                actor_type="admin",
+                action="admin_update",
+                changed_fields=changed_fields,
+                previous_values={k: v["old"] for k, v in changed_fields.items()},
+                new_values={k: v["new"] for k, v in changed_fields.items()},
+                reason="Updated via admin event editor",
+                source_url=event.original_source_url,
+            )
+        )
+
     db.commit()
     db.refresh(event)
     return event
 
 
 VALID_TRANSITIONS: dict[str, set[str]] = {
-    "draft": {"draft", "pending", "published", "rejected", "cancelled"},
-    "pending": {"pending", "draft", "published", "rejected", "cancelled"},
-    "published": {"published", "draft", "rejected", "cancelled", "expired"},
-    "rejected": {"rejected", "draft", "pending", "published"},
+    "draft": {"draft", "pending", "quarantined", "published", "stale", "rejected", "cancelled"},
+    "pending": {"pending", "quarantined", "draft", "published", "stale", "rejected", "cancelled"},
+    "quarantined": {"quarantined", "pending", "draft", "published", "stale", "rejected", "cancelled", "expired"},
+    "published": {"published", "draft", "quarantined", "stale", "rejected", "cancelled", "expired"},
+    "stale": {"stale", "published", "quarantined", "rejected", "cancelled", "expired", "draft"},
+    "rejected": {"rejected", "draft", "pending", "quarantined", "published"},
     "cancelled": {"cancelled", "draft"},
     "expired": {"expired", "draft"},
 }
@@ -312,7 +353,7 @@ def set_event_status(db: Session, event_id: int, status_name: str) -> Event:
     validate_event_status_transition(event.status, status_name)
     if status_name == "published":
         validate_publish_requirements(event)
-        if event.validation_outcome in ("needs_review", "rejected", None):
+        if event.validation_outcome in ("needs_review", "quarantined", "rejected", None):
             event.validation_outcome = "manually_published"
         if event.verified_at is None:
             event.verified_at = datetime.now(timezone.utc)
@@ -328,8 +369,23 @@ def set_event_status(db: Session, event_id: int, status_name: str) -> Event:
     elif status_name == "rejected":
         event.validation_outcome = "rejected"
 
+    prev_status = event.status
+    prev_pub = event.is_published
     event.status = status_name
     event.is_published = status_name == "published"
+    if prev_status != status_name or prev_pub != event.is_published:
+        db.add(
+            EventAuditLog(
+                event_id=event.id,
+                actor_type="admin",
+                action=f"status_{status_name}",
+                changed_fields={"status": {"old": prev_status, "new": status_name}},
+                previous_values={"status": prev_status, "is_published": prev_pub},
+                new_values={"status": status_name, "is_published": event.is_published},
+                reason=f"Admin status transition '{prev_status}' -> '{status_name}'",
+                source_url=event.original_source_url,
+            )
+        )
     db.commit()
     db.refresh(event)
     return event

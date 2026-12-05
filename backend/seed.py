@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import hash_password
 from app.db.session import engine
-from app.models import AdminUser, Category, DiscoverySource, Event, Location
+from app.models import AdminUser, Category, DiscoverySource, Event, Location, VerifiedOrganizer
 
 CATEGORIES = [
     {
@@ -569,6 +569,39 @@ def seed_database(populate_sample_event: bool = False) -> None:
                 )
                 db.add(src)
                 print(f"Created discovery source: {src.name} ({src.source_type})")
+
+        VERIFIED_ORGANIZERS = [
+            {"name": "Anna University", "domain": "annauniv.edu", "category": "university", "is_tamil_nadu": True, "trust_score": 1.0},
+            {"name": "IIT Madras", "domain": "iitm.ac.in", "category": "university", "is_tamil_nadu": True, "trust_score": 1.0},
+            {"name": "NIT Trichy", "domain": "nitt.edu", "category": "university", "is_tamil_nadu": True, "trust_score": 1.0},
+            {"name": "StartupTN", "domain": "startuptn.in", "category": "government", "is_tamil_nadu": True, "trust_score": 1.0},
+            {"name": "PSG College of Technology", "domain": "psgtech.edu", "category": "institution", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "Thiagarajar College of Engineering", "domain": "tce.edu", "category": "institution", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "VIT Vellore", "domain": "vit.ac.in", "category": "university", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "SSN College of Engineering", "domain": "ssn.edu.in", "category": "institution", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "SRM Institute of Science and Technology", "domain": "srmist.edu.in", "category": "university", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "Amrita Vishwa Vidyapeetham Coimbatore", "domain": "amrita.edu", "category": "university", "is_tamil_nadu": True, "trust_score": 0.95},
+            {"name": "Tamil Nadu e-Governance Agency", "domain": "tnega.tn.gov.in", "category": "government", "is_tamil_nadu": True, "trust_score": 1.0},
+            {"name": "ICT Academy Tamil Nadu", "domain": "ictacademy.in", "category": "organization", "is_tamil_nadu": True, "trust_score": 0.9},
+        ]
+
+        for org_info in VERIFIED_ORGANIZERS:
+            norm_name = " ".join(org_info["name"].lower().split())
+            existing_org = db.scalar(
+                select(VerifiedOrganizer).where(VerifiedOrganizer.domain == org_info["domain"])
+            )
+            if not existing_org:
+                db.add(
+                    VerifiedOrganizer(
+                        name=org_info["name"],
+                        normalized_name=norm_name,
+                        domain=org_info["domain"],
+                        category=org_info["category"],
+                        is_tamil_nadu=org_info["is_tamil_nadu"],
+                        trust_score=org_info["trust_score"],
+                        is_active=True,
+                    )
+                )
 
         db.commit()
         print("Seeding completed successfully.")

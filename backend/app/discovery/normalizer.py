@@ -36,6 +36,65 @@ DISTRICT_ALIASES = {
     "tanjore": "Thanjavur",
 }
 
+TN_TOWNS_TO_DISTRICTS = {
+    "hosur": "Krishnagiri",
+    "pollachi": "Coimbatore",
+    "peelamedu": "Coimbatore",
+    "saravanampatti": "Coimbatore",
+    "kalapatti": "Coimbatore",
+    "karaikudi": "Sivaganga",
+    "kumbakonam": "Thanjavur",
+    "neyveli": "Cuddalore",
+    "chidambaram": "Cuddalore",
+    "sivakasi": "Virudhunagar",
+    "rajapalayam": "Virudhunagar",
+    "ooty": "Nilgiris",
+    "udhagamandalam": "Nilgiris",
+    "coonoor": "Nilgiris",
+    "kodaikanal": "Dindigul",
+    "palani": "Dindigul",
+    "tambaram": "Chengalpattu",
+    "mahabalipuram": "Chengalpattu",
+    "kattankulathur": "Chengalpattu",
+    "kelambakkam": "Chengalpattu",
+    "siruseri": "Chengalpattu",
+    "sriperumbudur": "Kanchipuram",
+    "kancheepuram": "Kanchipuram",
+    "ambur": "Tirupathur",
+    "arakkonam": "Ranipet",
+    "nagercoil": "Kanyakumari",
+    "marthandam": "Kanyakumari",
+    "guindy": "Chennai",
+    "taramani": "Chennai",
+    "adyar": "Chennai",
+    "velachery": "Chennai",
+    "anna nagar": "Chennai",
+    "ambattur": "Chennai",
+    "sholinganallur": "Chennai",
+    "navalur": "Chengalpattu",
+    "mettupalayam": "Coimbatore",
+    "gobichettipalayam": "Erode",
+    "perundurai": "Erode",
+    "sathyamangalam": "Erode",
+    "tiruchengode": "Namakkal",
+    "rasipuram": "Namakkal",
+    "kovilpatti": "Thoothukudi",
+    "dindigul": "Dindigul",
+}
+
+NON_TN_LOCATIONS = {
+    "bengaluru", "bangalore", "hyderabad", "mumbai", "pune", "new delhi", "delhi",
+    "noida", "gurugram", "gurgaon", "kolkata", "ahmedabad", "jaipur", "lucknow",
+    "kochi", "ernakulam", "thiruvananthapuram", "trivandrum", "kozhikode", "calicut",
+    "mysuru", "mysore", "mangaluru", "mangalore", "visakhapatnam", "vijayawada",
+    "tirupati", "bhubaneswar", "chandigarh", "indore", "nagpur", "surat", "vadodara",
+    "guwahati", "patna", "bhopal", "goa", "panaji",
+    "san francisco", "new york", "london", "singapore", "dubai", "tokyo", "berlin",
+    "toronto", "seattle", "austin", "boston", "paris", "sydney", "melbourne",
+    "california", "karnataka", "maharashtra", "telangana", "kerala", "andhra pradesh",
+    "uttar pradesh", "gujarat", "rajasthan", "west bengal", "united states", "uk",
+}
+
 TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "ref", "fbclid", "gclid", "mc_cid", "mc_eid", "igshid"
@@ -200,7 +259,7 @@ def detect_event_type(title: str, description: str | None, explicit_type: str | 
 
 
 def _match_district_in_text(text: str) -> str | None:
-    """Matches a Tamil Nadu district or alias in text."""
+    """Matches a Tamil Nadu district, alias, or known town in text."""
     lowered = text.lower()
     for district in TAMIL_NADU_DISTRICTS:
         pattern = r"\b" + re.escape(district.lower()) + r"\b"
@@ -210,6 +269,21 @@ def _match_district_in_text(text: str) -> str | None:
         pattern = r"\b" + re.escape(alias) + r"\b"
         if re.search(pattern, lowered):
             return canonical
+    for town, canonical in TN_TOWNS_TO_DISTRICTS.items():
+        pattern = r"\b" + re.escape(town) + r"\b"
+        if re.search(pattern, lowered):
+            return canonical
+    return None
+
+
+def detect_non_tamil_nadu_location(*parts: str | None) -> str | None:
+    """Return the first explicit non-Tamil Nadu city/state/country found in location fields."""
+    combined = " ".join(p.strip() for p in parts if p and p.strip()).lower()
+    if not combined:
+        return None
+    for non_tn in sorted(NON_TN_LOCATIONS, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(non_tn) + r"\b", combined):
+            return non_tn
     return None
 
 

@@ -19,7 +19,7 @@ EventType = Literal[
 
 EventMode = Literal["online", "offline", "hybrid"]
 
-EventStatus = Literal["draft", "pending", "published", "rejected", "cancelled", "expired"]
+EventStatus = Literal["draft", "pending", "quarantined", "published", "stale", "rejected", "cancelled", "expired"]
 
 
 class CategoryBase(BaseModel):
@@ -282,11 +282,17 @@ class EventRead(BaseModel):
     additional_source_urls: list[str] = Field(default_factory=list)
     confidence_score: float = 0.0
     validation_outcome: str | None = None
+    validation_evidence: dict[str, Any] = Field(default_factory=dict)
+    quarantine_reason: str | None = None
+    recheck_attempts: int = 0
+    next_recheck_at: datetime | None = None
+    last_recheck_at: datetime | None = None
     content_hash: str | None = None
     update_history: list[dict[str, Any]] = Field(default_factory=list)
     discovered_at: datetime | None = None
     extracted_at: datetime | None = None
     verified_at: datetime | None = None
+    last_checked_at: datetime | None = None
 
 
 class EventList(BaseModel):
@@ -305,6 +311,9 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    csrf_token: str | None = None
+    expires_at: datetime | None = None
+    email: str | None = None
 
 
 class BulkEventActionRequest(BaseModel):
@@ -385,11 +394,55 @@ class DiscoverySourceUpdate(BaseModel):
 class DiscoverySourceRead(DiscoverySourceBase):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    is_archived: bool = False
+    archived_at: datetime | None = None
     last_crawl_time: datetime | None = None
     last_success_time: datetime | None = None
     last_error: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class EventFieldEvidenceRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    event_id: int
+    event_source_id: int | None = None
+    field_name: str
+    extracted_value: str
+    source_url: str
+    source_quote: str | None = None
+    fetch_timestamp: datetime
+    extraction_method: str
+    confidence: float = 0.0
+    created_at: datetime
+
+
+class EventAuditLogRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    event_id: int
+    actor_type: str
+    actor_id: str | None = None
+    action: str
+    changed_fields: dict[str, Any] = Field(default_factory=dict)
+    previous_values: dict[str, Any] = Field(default_factory=dict)
+    new_values: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = None
+    source_url: str | None = None
+    created_at: datetime
+
+
+class AdminAuditLogRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    admin_email: str | None = None
+    ip_address: str | None = None
+    action: str
+    target_type: str | None = None
+    target_id: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
 
 
 class DiscoverySourceList(BaseModel):

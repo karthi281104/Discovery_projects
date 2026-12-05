@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.discovery.fetcher import SafeFetcher
+from app.discovery.locking import acquire_lease, make_lock_owner_id, release_lease
 from app.discovery.normalizer import normalize_url
 from app.models import (
     DiscoveredUrl,
@@ -380,20 +381,45 @@ def _classify_hit(hit: SearchHit, region: str) -> float:
     return min(score, 1.0)
 
 
+async def verify_searxng_available(base_url: str, *, timeout: float = 5.0) -> bool:
+    """Check whether any candidate SearXNG endpoint responds with HTTP 200 JSON/HTML."""
+    endpoints = _candidate_searxng_endpoints(base_url)
+    for endpoint in endpoints:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=2.0), follow_redirects=True) as client:
+                resp = await client.get(
+                    endpoint,
+                    params={"q": "tamil nadu", "format": "json"},
+                    headers={"User-Agent": settings.discovery_user_agent},
+                )
+                if resp.status_code == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 async def execute_autonomous_search(
     db: Session,
     *,
     base_url: Optional[str] = None,
     max_queries: int = 20,
     results_per_query: int = 10,
+    languages: Optional[list[str] | tuple[str, ...]] = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """
     Executes autonomous query combinator, queries SearXNG, logs search_query_executions,
     and inserts new candidate canonical URLs into discovered_urls queue.
     """
-    target_url = base_url or settings.searxng_url or settings.discovery_search_url or "http://searxng:8080"
-    specs = generate_autonomous_queries(max_queries=max(max_queries * 3, 40))
+    target_url = base_url or settings.effective_search_url or "http://searxng:8080"
+    specs = generate_autonomous_queries(max_queries=max(max_queries * 4, 60))
+    if languages:
+        lang_set = {lang.strip().lower() for lang in languages if lang and lang.strip()}
+        if lang_set:
+            filtered_specs = [s for s in specs if s.language.lower() in lang_set]
+            if filtered_specs:
+                specs = filtered_specs
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = today_start + timedelta(days=1)
 
@@ -486,12 +512,63 @@ async def run_search_campaign(
     *,
     fetcher: SafeFetcher | None = None,
     region: str = "Tamil Nadu",
+    require_searxng: bool = False,
 ) -> SearchCampaign:
     """
     Autonomous search campaign integrating queue insertion, logging,
-    and source discovery for backward compatibility with worker and admin API.
+    distributed lease locking, and source discovery.
     """
-    target_url = settings.searxng_url or settings.discovery_search_url or "http://searxng:8080"
+    target_url = settings.effective_search_url or (
+        settings.discovery_search_url or settings.searxng_url or settings.searxng_base_url or ""
+    ).strip()
+    if settings.discovery_search_enabled and not target_url:
+        raise ValueError(
+            "Autonomous search is enabled (DISCOVERY_SEARCH_ENABLED=true) but no SearXNG URL "
+            "(DISCOVERY_SEARCH_URL / SEARXNG_URL) is configured."
+        )
+    if not target_url:
+        target_url = "http://searxng:8080"
+
+    if require_searxng:
+        ok = await verify_searxng_available(target_url, timeout=min(5.0, float(settings.discovery_request_timeout or 5.0)))
+        if not ok:
+            raise RuntimeError(
+                f"Configured SearXNG search endpoint '{target_url}' is unavailable."
+            )
+
+    lock_key = "scheduler:search_campaign"
+    lease_seconds = max(300, int(settings.discovery_request_timeout or 15) * 40)
+    owner_id = make_lock_owner_id()
+    now = datetime.now(timezone.utc)
+
+    # Mark crashed/abandoned running search campaigns older than the lease window as failed
+    cutoff = now - timedelta(seconds=lease_seconds)
+    abandoned_campaigns = db.scalars(
+        select(SearchCampaign).where(
+            SearchCampaign.status == "running",
+            SearchCampaign.started_at < cutoff,
+        )
+    ).all()
+    for abandoned in abandoned_campaigns:
+        abandoned.status = "failed"
+        abandoned.completed_at = now
+        abandoned.error_message = "Search campaign lease expired after worker crash or timeout"
+    if abandoned_campaigns:
+        db.commit()
+
+    # Acquire distributed lock so multiple replicas never run concurrent search campaigns
+    held_owner = acquire_lease(db, lock_key, owner_id=owner_id, lease_seconds=lease_seconds, as_of=now)
+    if held_owner is None:
+        existing_running = db.scalar(
+            select(SearchCampaign)
+            .where(SearchCampaign.status == "running")
+            .order_by(SearchCampaign.started_at.desc())
+            .limit(1)
+        )
+        if existing_running is not None:
+            return existing_running
+        raise RuntimeError("Search campaign is currently locked by another worker replica")
+
     started_at = datetime.now(timezone.utc)
     campaign = SearchCampaign(started_at=started_at, status="running", region=region)
     db.add(campaign)
@@ -505,11 +582,13 @@ async def run_search_campaign(
 
     try:
         # 1. Run autonomous search and queue URLs
+        langs = [l.strip() for l in (settings.discovery_search_languages or "en,ta").split(",") if l.strip()] or ["en", "ta"]
         stats = await execute_autonomous_search(
             db,
             base_url=target_url,
             max_queries=settings.discovery_search_max_queries or 12,
             results_per_query=settings.discovery_search_results_per_query or 10,
+            languages=langs,
             timeout=settings.discovery_request_timeout or 15.0,
         )
         campaign.queries_executed = stats["queries_executed"]
@@ -573,6 +652,7 @@ async def run_search_campaign(
         campaign.completed_at = completed_at
         campaign.duration_ms = int((completed_at - started_at).total_seconds() * 1000)
         db.commit()
+        release_lease(db, lock_key, owner_id)
         db.refresh(campaign)
 
     return campaign
@@ -589,8 +669,7 @@ class AutonomousSearchEngine:
     def __init__(self, base_url: Optional[str] = None):
         configured = (
             base_url
-            or getattr(settings, "searxng_base_url", None)
-            or getattr(settings, "searxng_url", None)
+            or settings.effective_search_url
             or "http://localhost:8080"
         )
         self.base_url = configured.rstrip("/")

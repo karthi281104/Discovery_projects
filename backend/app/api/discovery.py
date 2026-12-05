@@ -1,9 +1,10 @@
+from datetime import datetime, timezone
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, record_admin_audit
 from app.db.dependencies import get_db
 from app.discovery.fetcher import SafeFetcher
 from app.discovery.lifecycle import (
@@ -18,7 +19,16 @@ from app.discovery.service import (
     run_all_enabled_sources,
     run_discovery_for_source,
 )
-from app.models import AdminUser, DiscoveryRun, DiscoverySource, Event, EventSource, SearchCampaign
+from app.models import (
+    AdminUser,
+    DiscoveryRun,
+    DiscoverySource,
+    Event,
+    EventAuditLog,
+    EventFieldEvidence,
+    EventSource,
+    SearchCampaign,
+)
 from app.schemas import (
     AutonomousCampaignRequest,
     AutonomousCampaignResponse,
@@ -30,6 +40,8 @@ from app.schemas import (
     DiscoverySourceList,
     DiscoverySourceRead,
     DiscoverySourceUpdate,
+    EventAuditLogRead,
+    EventFieldEvidenceRead,
     EventRead,
     EventSourceRead,
 )
@@ -49,10 +61,13 @@ def auth(admin: AdminUser = Depends(get_current_admin)) -> AdminUser:
 @router.get("/sources", response_model=DiscoverySourceList)
 def list_sources(
     enabled_only: bool = False,
+    include_archived: bool = False,
     db: Session = Depends(get_db),
     _: AdminUser = Depends(auth),
 ):
     query = select(DiscoverySource).order_by(DiscoverySource.id)
+    if not include_archived:
+        query = query.where(DiscoverySource.is_archived.is_(False))
     if enabled_only:
         query = query.where(DiscoverySource.is_enabled.is_(True))
     items = list(db.scalars(query).all())
@@ -122,16 +137,60 @@ def toggle_source(
     return source
 
 
-@router.delete("/sources/{source_id}", status_code=204)
-def delete_source(
+@router.patch("/sources/{source_id}/archive", response_model=DiscoverySourceRead)
+def archive_source(
     source_id: int,
+    request: Request,
     db: Session = Depends(get_db),
-    _: AdminUser = Depends(auth),
+    admin: AdminUser = Depends(auth),
 ):
+    """Non-destructively archives a discovery source while preserving runs, links, and snapshots."""
     source = db.get(DiscoverySource, source_id)
     if not source:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Discovery source not found")
-    db.delete(source)
+    source.is_archived = True
+    source.is_enabled = False
+    source.archived_at = datetime.now(timezone.utc)
+    record_admin_audit(
+        db,
+        request=request,
+        admin_email=admin.email,
+        action="archive_source",
+        target_type="discovery_source",
+        target_id=str(source_id),
+        details={"name": source.name},
+    )
+    db.commit()
+    db.refresh(source)
+    return source
+
+
+@router.delete("/sources/{source_id}", status_code=204)
+def delete_source(
+    source_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: AdminUser = Depends(auth),
+):
+    """
+    Preserves historical discovery runs, event-source links, and snapshots by
+    archiving and disabling the source instead of executing a destructive DELETE.
+    """
+    source = db.get(DiscoverySource, source_id)
+    if not source:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Discovery source not found")
+    source.is_archived = True
+    source.is_enabled = False
+    source.archived_at = datetime.now(timezone.utc)
+    record_admin_audit(
+        db,
+        request=request,
+        admin_email=admin.email,
+        action="archive_source",
+        target_type="discovery_source",
+        target_id=str(source_id),
+        details={"name": source.name, "via": "delete_endpoint"},
+    )
     db.commit()
 
 
@@ -444,6 +503,38 @@ def get_event_sources(
     ]
 
 
+@router.get("/events/{event_id}/evidence", response_model=list[EventFieldEvidenceRead])
+def get_event_field_evidence(
+    event_id: int,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(auth),
+):
+    """Returns field-level extraction provenance and quotes supporting an event."""
+    return list(
+        db.scalars(
+            select(EventFieldEvidence)
+            .where(EventFieldEvidence.event_id == event_id)
+            .order_by(EventFieldEvidence.id.asc())
+        ).all()
+    )
+
+
+@router.get("/events/{event_id}/audit-logs", response_model=list[EventAuditLogRead])
+def get_event_audit_logs(
+    event_id: int,
+    db: Session = Depends(get_db),
+    _: AdminUser = Depends(auth),
+):
+    """Returns immutable audit entries recording field & lifecycle changes for an event."""
+    return list(
+        db.scalars(
+            select(EventAuditLog)
+            .where(EventAuditLog.event_id == event_id)
+            .order_by(EventAuditLog.created_at.desc(), EventAuditLog.id.desc())
+        ).all()
+    )
+
+
 @router.get("/review-queue", response_model=list[EventRead])
 def get_review_queue(
     limit: int = Query(default=50, ge=1, le=200),
@@ -454,10 +545,10 @@ def get_review_queue(
     events = db.scalars(
         select(Event)
         .where(
-            Event.status.in_(["pending", "draft"]),
+            Event.status.in_(["pending", "draft", "quarantined"]),
             or_(
-                Event.validation_outcome == "needs_review",
-                Event.status == "pending",
+                Event.validation_outcome.in_(["needs_review", "quarantined"]),
+                Event.status.in_(["pending", "quarantined"]),
             ),
         )
         .order_by(desc(Event.created_at))

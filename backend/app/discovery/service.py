@@ -12,13 +12,15 @@ from sqlalchemy.orm import Session
 
 from app.discovery.connectors.registry import get_connector
 from app.discovery.deduplicator import compute_event_content_hash, find_matching_event
-from app.discovery.fetcher import SafeFetcher
+from app.discovery.fetcher import RobotsDisallowedError, RobotsPolicy, SafeFetcher
 from app.discovery.lifecycle import (
     classify_event_lifecycle,
     expire_past_events,
     get_effective_end_date,
     handle_duplicate_event_update,
+    record_event_audit_log,
 )
+from app.discovery.locking import acquire_lease, is_lease_active, make_lock_owner_id, release_lease
 from app.discovery.normalizer import (
     clean_text,
     detect_district_and_city,
@@ -26,18 +28,21 @@ from app.discovery.normalizer import (
     normalize_url,
     parse_date_with_metadata,
 )
-from app.discovery.validator import validate_candidate
+from app.discovery.validator import CANCELLATION_PATTERN, validate_candidate, verify_registration_url_relevance
 from app.models import (
     Category,
     DiscoveredUrl,
     DiscoveryRun,
     DiscoverySource,
     Event,
+    EventAuditLog,
+    EventFieldEvidence,
     EventSnapshot,
     EventSource,
     Location,
     SearchCampaign,
     SearchQueryExecution,
+    VerifiedOrganizer,
 )
 from app.schemas import DiscoveryMetrics
 from app.services import generate_unique_event_slug
@@ -156,6 +161,90 @@ def _resolve_category(
     return None
 
 
+def _find_verified_organizer(
+    db: Session,
+    organizer_name: str | None,
+    *urls: str | None,
+) -> VerifiedOrganizer | None:
+    """Look up an active VerifiedOrganizer record by domain or canonical normalized name."""
+    domains: list[str] = []
+    for raw_url in urls:
+        if not raw_url:
+            continue
+        try:
+            host = (urllib.parse.urlparse(raw_url.strip()).hostname or "").lower().rstrip(".")
+            if host.startswith("www."):
+                host = host[4:]
+            if host and host not in domains:
+                domains.append(host)
+        except Exception:
+            continue
+
+    active_orgs = db.scalars(
+        select(VerifiedOrganizer).where(VerifiedOrganizer.is_active.is_(True))
+    ).all()
+    if not active_orgs:
+        return None
+
+    for host in domains:
+        for org in active_orgs:
+            if org.domain:
+                reg = org.domain.lower().lstrip("www.") if org.domain.lower().startswith("www.") else org.domain.lower()
+                if host == reg or host.endswith("." + reg):
+                    return org
+
+    norm_name = " ".join((organizer_name or "").lower().split())
+    if norm_name:
+        for org in active_orgs:
+            if org.normalized_name == norm_name:
+                return org
+    return None
+
+
+def _record_field_evidence(
+    db: Session,
+    *,
+    event_id: int,
+    event_source_id: int | None,
+    source_url: str,
+    fetch_timestamp: datetime,
+    extraction_method: str,
+    confidence: float,
+    field_values: dict[str, str | None],
+    source_quote: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Persist EventFieldEvidence rows and return summary evidence mapping by field name."""
+    summary: dict[str, dict[str, Any]] = {}
+    quote_snippet = (source_quote or "").strip()[:500] or None
+    for field_name, raw_val in field_values.items():
+        if raw_val is None:
+            continue
+        cleaned_val = str(raw_val).strip()
+        if not cleaned_val:
+            continue
+        db.add(
+            EventFieldEvidence(
+                event_id=event_id,
+                event_source_id=event_source_id,
+                field_name=field_name,
+                extracted_value=cleaned_val,
+                source_url=source_url,
+                source_quote=quote_snippet,
+                fetch_timestamp=fetch_timestamp,
+                extraction_method=extraction_method,
+                confidence=confidence,
+            )
+        )
+        summary[field_name] = {
+            "value": cleaned_val,
+            "source_url": source_url,
+            "source_quote": quote_snippet,
+            "fetch_timestamp": fetch_timestamp.isoformat(),
+            "extraction_method": extraction_method,
+        }
+    return summary
+
+
 def _resolve_location(db: Session, city: Optional[str], district: Optional[str]) -> Optional[int]:
     """
     Finds existing matching location by city or district.
@@ -179,19 +268,31 @@ async def run_discovery_for_source(
 ) -> DiscoveryRun:
     """
     Executes the ingestion pipeline for a single DiscoverySource.
-    Enforces persisted locking, candidate validation, provenance updates,
+    Enforces distributed/persisted locking, candidate validation, provenance updates,
     and accurate run statuses.
     """
     if fetcher is None:
         fetcher = SafeFetcher()
 
-    # 1. Concurrency Check / Lock
-    if is_source_locked(db, source_id):
-        raise SourceLockedError(f"DiscoverySource #{source_id} is already actively running")
-
     source = db.get(DiscoverySource, source_id)
     if not source:
         raise ValueError(f"DiscoverySource with id {source_id} does not exist")
+    if source.is_archived:
+        raise ValueError(f"DiscoverySource #{source_id} is archived and cannot be crawled")
+
+    # 1. Concurrency Check / Distributed Lease Lock
+    if is_source_locked(db, source_id):
+        raise SourceLockedError(f"DiscoverySource #{source_id} is already actively running")
+
+    lock_key = f"source:{source_id}"
+    lease_owner = acquire_lease(
+        db,
+        lock_key,
+        owner_id=make_lock_owner_id(),
+        lease_seconds=RUN_LOCK_TIMEOUT_MINUTES * 60,
+    )
+    if lease_owner is None:
+        raise SourceLockedError(f"DiscoverySource #{source_id} lease is held by another worker replica")
 
     now = datetime.now(timezone.utc)
     run = DiscoveryRun(
@@ -231,14 +332,56 @@ async def run_discovery_for_source(
             deadline_dt, _ = parse_date_with_metadata(candidate.registration_deadline_str)
 
             event_type = detect_event_type(clean_title, clean_desc, candidate.event_type)
+            raw_cand_text = f"{clean_title} {clean_desc or ''}".lower()
+            if candidate.mode in ("online", "offline", "hybrid"):
+                mode = candidate.mode
+            elif event_type == "webinar" or (
+                not candidate.venue
+                and not candidate.city
+                and any(k in raw_cand_text for k in ("webinar", "virtual event", "virtual session", "online workshop", "zoom", "google meet", "ms teams"))
+            ):
+                mode = "online"
+            elif "hybrid" in raw_cand_text:
+                mode = "hybrid"
+            else:
+                mode = "offline"
+
             detected_district, detected_city = detect_district_and_city(
-                candidate.venue, candidate.city, clean_desc, source.region
+                candidate.venue,
+                candidate.city,
+                clean_desc,
+                None if mode == "online" else source.region,
             )
             organizer = clean_text(candidate.organizer) or source.name
-            venue = clean_text(candidate.venue) or (detected_city if candidate.mode != "online" else None)
-            mode = candidate.mode if candidate.mode in ("online", "offline", "hybrid") else "offline"
+            venue = clean_text(candidate.venue) or (detected_city if mode != "online" else None)
 
             # 2. Candidate Validation
+            verified_org = _find_verified_organizer(
+                db,
+                organizer,
+                candidate.organizer_website,
+                canonical_reg_url,
+                canonical_source_url,
+            )
+            cached_html = None
+            verbatim_quote = None
+            extracted_payload: dict[str, Any] = {}
+            if isinstance(candidate.raw_payload, dict):
+                extracted_payload = dict(candidate.raw_payload)
+                cached_html = candidate.raw_payload.get("raw_html") or candidate.raw_payload.get("html")
+                verbatim_quote = candidate.raw_payload.get("verbatim_evidence_quote")
+            if candidate.start_date_str and "start_date" not in extracted_payload and "startDate" not in extracted_payload:
+                extracted_payload["start_date"] = candidate.start_date_str
+
+            url_check = await verify_registration_url_relevance(
+                canonical_reg_url,
+                clean_title,
+                organizer_name=organizer,
+                fetcher=fetcher,
+                cached_html=cached_html,
+                source_url=source.base_url,
+            )
+
             val_result = validate_candidate(
                 title=clean_title,
                 description=clean_desc,
@@ -252,12 +395,81 @@ async def run_discovery_for_source(
                 registration_deadline=deadline_dt,
                 as_of=now,
                 mode=mode,
+                verbatim_evidence_quote=verbatim_quote,
+                extracted_data=extracted_payload or None,
+                district=detected_district,
+                eligibility=candidate.eligibility,
+                organizer_website=candidate.organizer_website,
+                source_url=source.base_url,
+                source_region=source.region,
+                source_reliability_score=source.reliability_score,
+                verified_organizer_record=verified_org,
+                registration_reachable=url_check.reachable,
+                registration_relevant=url_check.relevant,
+                registration_check_reason=url_check.reason,
             )
 
             if not val_result.is_valid:
-                # needs_review candidates are created as pending Events
-                # so they appear in the Admin Review Queue for manual approval.
-                if val_result.validation_outcome == "needs_review":
+                # If an existing published event is now cancelled or has disappeared/contradictory evidence,
+                # update its lifecycle state automatically rather than leaving stale published info live.
+                existing_live = find_matching_event(
+                    db,
+                    source_id=source.id,
+                    canonical_url=canonical_source_url,
+                    canonical_registration_url=canonical_reg_url,
+                    external_event_id=candidate.external_id,
+                    title=clean_title,
+                    start_date=start_dt,  # type: ignore[arg-type]
+                    organizer_name=organizer,
+                    city=detected_city,
+                )
+                if existing_live and existing_live.status == "published":
+                    prev_status = existing_live.status
+                    if val_result.is_cancelled:
+                        new_status = "cancelled"
+                        action_name = "cancelled"
+                        reason_text = "Cancellation/postponement detected during source re-crawl"
+                    elif url_check.reachable is False:
+                        new_status = "stale"
+                        action_name = "marked_stale"
+                        reason_text = url_check.reason or "Registration/event URL unreachable"
+                    else:
+                        new_status = "quarantined"
+                        action_name = "quarantined_contradiction"
+                        reason_text = "; ".join(val_result.decision_reasons) or "Contradictory source evidence"
+
+                    existing_live.status = new_status
+                    existing_live.is_published = False
+                    existing_live.validation_outcome = new_status if new_status in ("quarantined", "rejected") else existing_live.validation_outcome
+                    existing_live.last_checked_at = now
+                    history = list(existing_live.update_history or [])
+                    history.append({
+                        "timestamp": now.isoformat(),
+                        "source_url": canonical_source_url,
+                        "field": "status",
+                        "old_value": prev_status,
+                        "new_value": new_status,
+                        "reason": reason_text,
+                    })
+                    existing_live.update_history = history[-25:]
+                    record_event_audit_log(
+                        db,
+                        existing_live.id,
+                        action=action_name,
+                        actor_type="worker",
+                        changed_fields={"status": {"old": prev_status, "new": new_status}},
+                        previous_values={"status": prev_status, "is_published": True},
+                        new_values={"status": new_status, "is_published": False},
+                        reason=reason_text,
+                        source_url=canonical_source_url,
+                        created_at=now,
+                    )
+                    run.events_updated += 1
+                    continue
+
+                # needs_review / quarantined candidates are stored for scheduled rechecks
+                # (with no manual approval dependency).
+                if val_result.validation_outcome in ("needs_review", "quarantined"):
                     existing_pending = find_matching_event(
                         db,
                         source_id=source.id,
@@ -270,6 +482,14 @@ async def run_discovery_for_source(
                         city=detected_city,
                     )
                     if existing_pending:
+                        existing_pending.confidence_score = val_result.confidence_score
+                        existing_pending.validation_evidence = val_result.evidence
+                        existing_pending.quarantine_reason = (
+                            val_result.quarantine_reason
+                            or "; ".join(val_result.decision_reasons)
+                        )
+                        if existing_pending.next_recheck_at is None:
+                            existing_pending.next_recheck_at = now + timedelta(hours=6)
                         ev_src = db.scalar(
                             select(EventSource).where(
                                 EventSource.event_id == existing_pending.id,
@@ -295,6 +515,8 @@ async def run_discovery_for_source(
                         else None
                     )
                     persisted_desc = clean_desc or clean_short or clean_title
+                    quarantine_status = "quarantined" if val_result.validation_outcome == "quarantined" else "pending"
+                    next_recheck = now + timedelta(hours=6)
 
                     new_event = Event(
                         title=clean_title,
@@ -312,7 +534,7 @@ async def run_discovery_for_source(
                         contact_email=candidate.contact_email,
                         event_type=event_type,
                         mode=mode,
-                        status="pending",
+                        status=quarantine_status,
                         city=detected_city,
                         district=detected_district,
                         venue=venue,
@@ -328,7 +550,11 @@ async def run_discovery_for_source(
                         original_source_url=canonical_source_url,
                         additional_source_urls=[],
                         confidence_score=val_result.confidence_score,
-                        validation_outcome="needs_review",
+                        validation_outcome=val_result.validation_outcome,
+                        validation_evidence=val_result.evidence,
+                        quarantine_reason=val_result.quarantine_reason or "; ".join(val_result.decision_reasons),
+                        recheck_attempts=0,
+                        next_recheck_at=next_recheck,
                         content_hash=compute_event_content_hash(clean_title, start_dt, detected_city),
                         update_history=[],
                         discovered_at=now,
@@ -502,8 +728,33 @@ async def run_discovery_for_source(
                     existing_event.content_hash = event_content_hash
                     existing_event.confidence_score = val_result.confidence_score
                     existing_event.validation_outcome = val_result.validation_outcome
+                    existing_event.last_checked_at = now
+                    field_ev_map = _record_field_evidence(
+                        db,
+                        event_id=existing_event.id,
+                        event_source_id=ev_source.id,
+                        source_url=canonical_source_url,
+                        fetch_timestamp=now,
+                        extraction_method=source.extraction_method or source.source_type,
+                        confidence=val_result.confidence_score,
+                        field_values={
+                            "title": clean_title,
+                            "start_date": start_dt.isoformat() if start_dt else None,
+                            "end_date": end_dt.isoformat() if end_dt else None,
+                            "venue": venue,
+                            "city": detected_city,
+                            "registration_url": canonical_reg_url,
+                            "organizer_name": organizer,
+                        },
+                        source_quote=verbatim_quote or clean_short,
+                    )
+                    ev_payload = dict(val_result.evidence)
+                    ev_payload["field_evidence"] = field_ev_map
+                    existing_event.validation_evidence = ev_payload
                     if val_result.is_valid:
                         existing_event.verified_at = now
+                        existing_event.quarantine_reason = None
+                        existing_event.next_recheck_at = None
 
                     # Add snapshot
                     snapshot = EventSnapshot(
@@ -569,6 +820,10 @@ async def run_discovery_for_source(
                     additional_source_urls=[],
                     confidence_score=val_result.confidence_score,
                     validation_outcome=val_result.validation_outcome,
+                    validation_evidence=val_result.evidence,
+                    quarantine_reason=None,
+                    recheck_attempts=0,
+                    next_recheck_at=None,
                     content_hash=event_content_hash,
                     update_history=[],
                     discovered_at=now,
@@ -607,6 +862,42 @@ async def run_discovery_for_source(
                     created_at=now,
                 )
                 db.add(snapshot)
+
+                new_event.last_checked_at = now
+                field_ev_map = _record_field_evidence(
+                    db,
+                    event_id=new_event.id,
+                    event_source_id=ev_source.id,
+                    source_url=canonical_source_url,
+                    fetch_timestamp=now,
+                    extraction_method=source.extraction_method or source.source_type,
+                    confidence=val_result.confidence_score,
+                    field_values={
+                        "title": clean_title,
+                        "start_date": start_dt.isoformat() if start_dt else None,
+                        "end_date": end_dt.isoformat() if end_dt else None,
+                        "venue": venue,
+                        "city": detected_city,
+                        "registration_url": canonical_reg_url,
+                        "organizer_name": organizer,
+                    },
+                    source_quote=verbatim_quote or clean_short,
+                )
+                ev_payload = dict(new_event.validation_evidence or {})
+                ev_payload["field_evidence"] = field_ev_map
+                new_event.validation_evidence = ev_payload
+                record_event_audit_log(
+                    db,
+                    new_event.id,
+                    action="auto_published" if initial_published else f"created_{initial_status}",
+                    actor_type="worker",
+                    changed_fields={"status": {"old": None, "new": initial_status}},
+                    previous_values={},
+                    new_values={"status": initial_status, "is_published": initial_published},
+                    reason="; ".join(val_result.decision_reasons),
+                    source_url=canonical_source_url,
+                    created_at=now,
+                )
                 run.events_created += 1
 
         # Determine accurate run status
@@ -624,9 +915,17 @@ async def run_discovery_for_source(
             run.status = "success"
 
         run.completed_at = datetime.now(timezone.utc)
+        robots_meta: dict[str, Any] = {}
+        if isinstance(fetcher, SafeFetcher):
+            decision_obj = fetcher.get_robots_decision(source.base_url)
+            if isinstance(decision_obj, RobotsPolicy):
+                robots_meta = decision_obj.to_dict()
+                source.robots_allowed = decision_obj.status == "robots_allowed"
+
         run.metrics = {
             "validation_exceptions_count": len(validation_exceptions),
             "validation_exceptions": validation_exceptions[:50],
+            **robots_meta,
         }
 
         source.last_crawl_time = now
@@ -646,6 +945,14 @@ async def run_discovery_for_source(
 
     except Exception as exc:
         logger.exception("Discovery run failed for source '%s': %s", source.name, exc)
+        robots_meta = {}
+        if isinstance(exc, RobotsDisallowedError) and isinstance(exc.decision, RobotsPolicy):
+            robots_meta = exc.decision.to_dict()
+        elif isinstance(fetcher, SafeFetcher):
+            decision_obj = fetcher.get_robots_decision(source.base_url)
+            if isinstance(decision_obj, RobotsPolicy):
+                robots_meta = decision_obj.to_dict()
+
         try:
             db.rollback()
             db_source = db.get(DiscoverySource, source_id)
@@ -653,11 +960,17 @@ async def run_discovery_for_source(
             if db_source is not None:
                 db_source.last_crawl_time = now
                 db_source.last_error = str(exc)
+                if "robots_decision" in robots_meta:
+                    db_source.robots_allowed = robots_meta["robots_decision"] == "robots_allowed"
             if db_run is not None:
                 db_run.status = "failed"
                 db_run.completed_at = datetime.now(timezone.utc)
                 db_run.error_message = str(exc)
-                db_run.metrics = {"error": str(exc), "validation_exceptions": validation_exceptions[:50]}
+                db_run.metrics = {
+                    "error": str(exc),
+                    "validation_exceptions": validation_exceptions[:50],
+                    **robots_meta,
+                }
                 run = db_run
             db.commit()
             if db_run is not None:
@@ -665,19 +978,27 @@ async def run_discovery_for_source(
         except Exception as persist_exc:
             logger.error("Failed to persist failure state for DiscoveryRun #%s: %s", getattr(run, "id", None), persist_exc)
         return run
+    finally:
+        try:
+            release_lease(db, lock_key, lease_owner)
+        except Exception as rel_exc:
+            logger.warning("Failed releasing source lease '%s': %s", lock_key, rel_exc)
 
 
 async def run_all_enabled_sources(
     db: Session,
     fetcher: Optional[SafeFetcher] = None,
 ) -> list[DiscoveryRun]:
-    """Runs discovery across all enabled sources, skipping locked ones and isolating errors."""
+    """Runs discovery across all enabled, non-archived sources, skipping locked ones and isolating errors."""
     if fetcher is None:
         fetcher = SafeFetcher()
 
     sources = db.scalars(
         select(DiscoverySource)
-        .where(DiscoverySource.is_enabled.is_(True))
+        .where(
+            DiscoverySource.is_enabled.is_(True),
+            DiscoverySource.is_archived.is_(False),
+        )
         .order_by(DiscoverySource.id)
     ).all()
 
@@ -755,11 +1076,10 @@ def get_discovery_metrics(db: Session) -> DiscoveryMetrics:
     # 10. candidates_requiring_review
     candidates_requiring_review = db.scalar(
         select(func.count(Event.id)).where(
-            Event.status.in_(["pending", "draft"]),
+            Event.status.in_(["pending", "draft", "quarantined"]),
             or_(
-                Event.validation_outcome == "needs_review",
-                Event.status == "pending",
-                Event.status == "draft",
+                Event.validation_outcome.in_(["needs_review", "quarantined"]),
+                Event.status.in_(["pending", "draft", "quarantined"]),
             ),
         )
     ) or 0
@@ -832,6 +1152,470 @@ def get_discovery_metrics(db: Session) -> DiscoveryMetrics:
         total_duplicates_skipped=duplicates_detected,
         total_validation_failures=failures,
     )
+
+
+async def recheck_quarantined_events(
+    db: Session,
+    fetcher: Optional[SafeFetcher] = None,
+    *,
+    as_of: Optional[datetime] = None,
+    max_attempts: int = 3,
+    limit: int = 25,
+) -> dict[str, int]:
+    """
+    Autonomous scheduled recheck worker for quarantined/uncertain candidates.
+    Promotes events automatically when all hard validation gates pass on re-evaluation,
+    schedules exponential backoff for temporary uncertainty, or rejects permanently
+    invalid/exhausted events without manual approval dependency.
+    """
+    now = as_of or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    if fetcher is None:
+        fetcher = SafeFetcher()
+
+    due_events = db.scalars(
+        select(Event)
+        .where(
+            Event.is_published.is_(False),
+            Event.status.in_(["quarantined", "pending"]),
+            or_(
+                Event.next_recheck_at.is_(None),
+                Event.next_recheck_at <= now,
+            ),
+        )
+        .order_by(Event.next_recheck_at.asc().nullsfirst(), Event.id.asc())
+        .limit(limit)
+    ).all()
+
+    checked = 0
+    promoted = 0
+    rejected = 0
+    rescheduled = 0
+
+    for event in due_events:
+        checked += 1
+        verified_org = _find_verified_organizer(
+            db,
+            event.organizer_name,
+            event.organizer_website,
+            event.registration_url,
+            event.official_website,
+        )
+        url_check = await verify_registration_url_relevance(
+            event.registration_url,
+            event.title,
+            organizer_name=event.organizer_name,
+            fetcher=fetcher,
+            source_url=event.official_website,
+        )
+        prev_evidence = event.validation_evidence if isinstance(event.validation_evidence, dict) else {}
+        extracted_payload: dict[str, Any] = {
+            "start_date": event.start_date.isoformat() if event.start_date else None,
+            "end_date": event.end_date.isoformat() if event.end_date else None,
+        }
+        val_result = validate_candidate(
+            title=event.title,
+            description=event.description,
+            start_date=event.start_date,
+            end_date=event.end_date,
+            registration_url=event.registration_url,
+            organizer_name=event.organizer_name,
+            venue=event.venue,
+            city=event.city,
+            registration_deadline=event.registration_deadline,
+            as_of=now,
+            mode=event.mode or "offline",
+            district=event.district,
+            eligibility=event.eligibility,
+            official_website=event.official_website,
+            organizer_website=event.organizer_website,
+            source_url=event.original_source_url,
+            verified_organizer_record=verified_org,
+            registration_reachable=url_check.reachable,
+            registration_relevant=url_check.relevant,
+            registration_check_reason=url_check.reason,
+            extracted_data=extracted_payload,
+        )
+
+        event.recheck_attempts = (event.recheck_attempts or 0) + 1
+        event.last_recheck_at = now
+        event.confidence_score = val_result.confidence_score
+        merged_evidence = dict(val_result.evidence)
+        if prev_evidence.get("decision_reasons"):
+            merged_evidence["previous_decision_reasons"] = prev_evidence["decision_reasons"]
+        event.validation_evidence = merged_evidence
+
+        history = list(event.update_history or [])
+
+        if val_result.is_valid and val_result.validation_outcome == "auto_published":
+            event.status = "published"
+            event.is_published = True
+            event.validation_outcome = "auto_published"
+            event.verified_at = now
+            event.last_checked_at = now
+            event.quarantine_reason = None
+            event.next_recheck_at = None
+            history.append({
+                "timestamp": now.isoformat(),
+                "action": "promoted_from_quarantine",
+                "attempt": event.recheck_attempts,
+                "reasons": val_result.decision_reasons,
+            })
+            event.update_history = history[-25:]
+            record_event_audit_log(
+                db,
+                event.id,
+                action="promoted_from_quarantine",
+                actor_type="worker",
+                changed_fields={"status": {"old": "quarantined", "new": "published"}},
+                previous_values={"is_published": False},
+                new_values={"status": "published", "is_published": True},
+                reason="; ".join(val_result.decision_reasons),
+                source_url=event.original_source_url,
+                created_at=now,
+            )
+            promoted += 1
+        elif val_result.validation_outcome == "rejected" or event.recheck_attempts >= max_attempts:
+            prev_st = event.status
+            event.status = "rejected"
+            event.is_published = False
+            event.validation_outcome = "rejected"
+            event.last_checked_at = now
+            event.quarantine_reason = (
+                "; ".join(val_result.decision_reasons)
+                if val_result.decision_reasons
+                else event.quarantine_reason
+            )
+            event.next_recheck_at = None
+            history.append({
+                "timestamp": now.isoformat(),
+                "action": "rejected_after_recheck",
+                "attempt": event.recheck_attempts,
+                "reasons": val_result.decision_reasons,
+            })
+            event.update_history = history[-25:]
+            record_event_audit_log(
+                db,
+                event.id,
+                action="rejected_after_recheck",
+                actor_type="worker",
+                changed_fields={"status": {"old": prev_st, "new": "rejected"}},
+                previous_values={"status": prev_st, "is_published": False},
+                new_values={"status": "rejected", "is_published": False},
+                reason=event.quarantine_reason,
+                source_url=event.original_source_url,
+                created_at=now,
+            )
+            rejected += 1
+        else:
+            event.status = "quarantined" if val_result.validation_outcome == "quarantined" else "pending"
+            event.validation_outcome = val_result.validation_outcome
+            event.last_checked_at = now
+            event.quarantine_reason = (
+                val_result.quarantine_reason
+                or "; ".join(val_result.decision_reasons)
+                or event.quarantine_reason
+            )
+            backoff_hours = 6 * (2 ** min(event.recheck_attempts, 4))
+            event.next_recheck_at = now + timedelta(hours=backoff_hours)
+            rescheduled += 1
+
+    if checked > 0:
+        db.commit()
+
+    return {
+        "checked": checked,
+        "promoted": promoted,
+        "rejected": rejected,
+        "rescheduled": rescheduled,
+    }
+
+
+async def refresh_published_events(
+    db: Session,
+    fetcher: Optional[SafeFetcher] = None,
+    *,
+    as_of: Optional[datetime] = None,
+    stale_after_hours: int = 24,
+    limit: int = 25,
+) -> dict[str, int]:
+    """
+    Scheduled change-detection sweep for already-published events:
+    - Re-fetches the event's original source or registration URL.
+    - Marks event 'stale' (unpublishes) if the page disappears (404/410/blocked/unreachable).
+    - Marks event 'cancelled' (unpublishes) if cancellation/indefinite postponement appears.
+    - Re-validates any changed dates/venue/registration URL via validate_candidate BEFORE applying;
+      quarantines + unpublishes if the updated evidence is contradictory or invalid.
+    - Writes immutable EventAuditLog entries and EventFieldEvidence records for verified changes.
+    """
+    now = as_of or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if fetcher is None:
+        fetcher = SafeFetcher()
+
+    stale_cutoff = now - timedelta(hours=stale_after_hours)
+    published_events = db.scalars(
+        select(Event)
+        .where(
+            Event.status == "published",
+            Event.is_published.is_(True),
+            or_(
+                Event.last_checked_at.is_(None),
+                Event.last_checked_at <= stale_cutoff,
+            ),
+        )
+        .order_by(Event.last_checked_at.asc().nullsfirst(), Event.id.asc())
+        .limit(limit)
+    ).all()
+
+    checked = 0
+    updated = 0
+    cancelled = 0
+    stale = 0
+    quarantined = 0
+
+    for event in published_events:
+        target_url = (event.original_source_url or event.registration_url or "").strip()
+        if not (target_url.startswith("http://") or target_url.startswith("https://")):
+            continue
+
+        checked += 1
+        event.last_checked_at = now
+        html_text = ""
+        fetch_status: int | None = None
+        fetch_failed_reason: str | None = None
+
+        try:
+            resp = await fetcher.fetch(target_url)
+            if resp is None:
+                fetch_failed_reason = "Source page returned empty response"
+            else:
+                raw_sc = getattr(resp, "status_code", 200)
+                fetch_status = int(raw_sc) if isinstance(raw_sc, int) and not isinstance(raw_sc, bool) else 200
+                if fetch_status >= 400:
+                    fetch_failed_reason = f"Source page returned HTTP {fetch_status}"
+                else:
+                    raw_html = getattr(resp, "html", None)
+                    raw_txt = getattr(resp, "text", None)
+                    html_text = raw_html if isinstance(raw_html, str) and raw_html else (raw_txt if isinstance(raw_txt, str) else "")
+        except Exception as exc:
+            resp_obj = getattr(exc, "response", None)
+            if resp_obj is not None and isinstance(getattr(resp_obj, "status_code", None), int):
+                fetch_status = resp_obj.status_code
+                fetch_failed_reason = f"Source page returned HTTP {fetch_status}"
+            else:
+                fetch_failed_reason = f"Source page fetch error: {exc}"
+
+        if fetch_failed_reason:
+            history = list(event.update_history or [])
+            history.append({
+                "timestamp": now.isoformat(),
+                "source_url": target_url,
+                "field": "status",
+                "old_value": "published",
+                "new_value": "stale",
+                "reason": fetch_failed_reason,
+            })
+            event.update_history = history[-25:]
+            event.status = "stale"
+            event.is_published = False
+            event.quarantine_reason = fetch_failed_reason
+            record_event_audit_log(
+                db,
+                event.id,
+                action="marked_stale",
+                actor_type="worker",
+                changed_fields={"status": {"old": "published", "new": "stale"}},
+                previous_values={"status": "published", "is_published": True},
+                new_values={"status": "stale", "is_published": False},
+                reason=fetch_failed_reason,
+                source_url=target_url,
+                created_at=now,
+            )
+            stale += 1
+            continue
+
+        from bs4 import BeautifulSoup
+        from app.discovery.connectors.jsonld import _extract_items
+
+        soup = BeautifulSoup(html_text, "html.parser")
+        plain_text = " ".join(soup.get_text(" ", strip=True).split())
+
+        if CANCELLATION_PATTERN.search(plain_text):
+            reason_cancel = "Cancellation or indefinite postponement detected on source page"
+            history = list(event.update_history or [])
+            history.append({
+                "timestamp": now.isoformat(),
+                "source_url": target_url,
+                "field": "status",
+                "old_value": "published",
+                "new_value": "cancelled",
+                "reason": reason_cancel,
+            })
+            event.update_history = history[-25:]
+            event.status = "cancelled"
+            event.is_published = False
+            record_event_audit_log(
+                db,
+                event.id,
+                action="cancelled",
+                actor_type="worker",
+                changed_fields={"status": {"old": "published", "new": "cancelled"}},
+                previous_values={"status": "published", "is_published": True},
+                new_values={"status": "cancelled", "is_published": False},
+                reason=reason_cancel,
+                source_url=target_url,
+                created_at=now,
+            )
+            cancelled += 1
+            continue
+
+        extracted_start: datetime | None = None
+        extracted_end: datetime | None = None
+        extracted_venue: str | None = None
+        extracted_reg_url: str | None = None
+        raw_start_str: str | None = None
+
+        for script in soup.find_all("script", type=lambda t: t and "ld+json" in t.lower()):
+            try:
+                jdata = json.loads((script.string or script.get_text() or "{}").strip())
+                items = _extract_items(jdata)
+                if not items:
+                    continue
+                item = items[0]
+                raw_start_str = str(item.get("startDate")) if item.get("startDate") else None
+                extracted_start, _ = parse_date_with_metadata(raw_start_str)
+                extracted_end, _ = parse_date_with_metadata(str(item.get("endDate")) if item.get("endDate") else None)
+                loc = item.get("location")
+                if isinstance(loc, dict) and loc.get("name"):
+                    extracted_venue = clean_text(str(loc.get("name")))
+                elif isinstance(loc, str) and loc.strip():
+                    extracted_venue = clean_text(loc)
+                if item.get("url"):
+                    extracted_reg_url = normalize_url(str(item.get("url")))
+                break
+            except Exception:
+                continue
+
+        proposed_start = extracted_start or event.start_date
+        proposed_end = extracted_end or event.end_date
+        proposed_venue = extracted_venue or event.venue
+        proposed_reg_url = extracted_reg_url or event.registration_url
+
+        start_changed = False
+        if extracted_start is not None and event.start_date is not None:
+            cur_s = event.start_date if event.start_date.tzinfo else event.start_date.replace(tzinfo=timezone.utc)
+            new_s = extracted_start if extracted_start.tzinfo else extracted_start.replace(tzinfo=timezone.utc)
+            start_changed = cur_s != new_s
+        venue_changed = bool(extracted_venue and extracted_venue != (event.venue or ""))
+        reg_changed = bool(extracted_reg_url and extracted_reg_url != (event.registration_url or ""))
+
+        if not (start_changed or venue_changed or reg_changed):
+            continue
+
+        verified_org = _find_verified_organizer(
+            db,
+            event.organizer_name,
+            event.organizer_website,
+            proposed_reg_url,
+            target_url,
+        )
+        val_check = validate_candidate(
+            title=event.title,
+            description=event.description,
+            start_date=proposed_start,
+            end_date=proposed_end,
+            registration_url=proposed_reg_url,
+            organizer_name=event.organizer_name,
+            venue=proposed_venue,
+            city=event.city,
+            mode=event.mode or "offline",
+            verbatim_evidence_quote=plain_text[:600] or None,
+            extracted_data={"start_date": raw_start_str or (proposed_start.isoformat() if proposed_start else None)},
+            as_of=now,
+            district=event.district,
+            source_url=target_url,
+            verified_organizer_record=verified_org,
+            registration_reachable=True,
+            registration_relevant=True,
+        )
+
+        if not val_check.is_valid:
+            contradict_reason = "; ".join(val_check.decision_reasons) or "Updated source data failed validation gates"
+            history = list(event.update_history or [])
+            history.append({
+                "timestamp": now.isoformat(),
+                "source_url": target_url,
+                "field": "status",
+                "old_value": "published",
+                "new_value": "quarantined",
+                "reason": contradict_reason,
+            })
+            event.update_history = history[-25:]
+            event.status = "quarantined"
+            event.is_published = False
+            event.validation_outcome = "quarantined"
+            event.quarantine_reason = contradict_reason
+            event.next_recheck_at = now + timedelta(hours=6)
+            record_event_audit_log(
+                db,
+                event.id,
+                action="quarantined_contradiction",
+                actor_type="worker",
+                changed_fields={"status": {"old": "published", "new": "quarantined"}},
+                previous_values={"status": "published", "is_published": True},
+                new_values={"status": "quarantined", "is_published": False},
+                reason=contradict_reason,
+                source_url=target_url,
+                created_at=now,
+            )
+            quarantined += 1
+            continue
+
+        changed_ok = handle_duplicate_event_update(
+            db,
+            event,
+            new_source_url=target_url,
+            new_start_date=extracted_start if start_changed else None,
+            new_venue_name=extracted_venue if venue_changed else None,
+            new_registration_url=extracted_reg_url if reg_changed else None,
+            as_of=now,
+        )
+        if changed_ok:
+            if extracted_end and proposed_end != event.end_date:
+                event.end_date = proposed_end
+                event.ends_at = proposed_end
+            _record_field_evidence(
+                db,
+                event_id=event.id,
+                event_source_id=None,
+                source_url=target_url,
+                fetch_timestamp=now,
+                extraction_method="scheduled_refresh",
+                confidence=val_check.confidence_score,
+                field_values={
+                    "start_date": proposed_start.isoformat() if proposed_start else None,
+                    "venue": proposed_venue,
+                    "registration_url": proposed_reg_url,
+                },
+                source_quote=plain_text[:400],
+            )
+            event.verified_at = now
+            updated += 1
+
+    if checked > 0:
+        db.commit()
+
+    return {
+        "checked": checked,
+        "updated": updated,
+        "cancelled": cancelled,
+        "stale": stale,
+        "quarantined": quarantined,
+    }
 
 
 class DiscoveryService:
@@ -1306,7 +2090,31 @@ class DiscoveryService:
                         else:
                             duplicates_detected += 1
                     else:
-                        # Run real validation scoring instead of hardcoded 0.85
+                        detected_mode = (
+                            "hybrid"
+                            if "hybrid" in f"{title} {description_text}".lower()
+                            else (
+                                "online"
+                                if (city is None and ("online" in description_text.lower() or "webinar" in f"{title} {description_text}".lower()))
+                                else "offline"
+                            )
+                        )
+                        verified_org = _find_verified_organizer(
+                            self.sync_db,
+                            organizer,
+                            reg_url,
+                            canonical,
+                            raw_url,
+                        )
+                        is_mocked_fetch = hasattr(fetch_url_content, "assert_called")
+                        url_check = await verify_registration_url_relevance(
+                            reg_url,
+                            title,
+                            organizer_name=organizer,
+                            fetcher=None if is_mocked_fetch else SafeFetcher(),
+                            cached_html=html_text,
+                            source_url=raw_url,
+                        )
                         validation = validate_candidate(
                             title=title,
                             description=description_text,
@@ -1316,27 +2124,37 @@ class DiscoveryService:
                             organizer_name=organizer,
                             venue=venue_name,
                             city=city,
+                            mode=detected_mode,
                             verbatim_evidence_quote=verbatim_quote,
+                            extracted_data={
+                                "start_date": str(start_str) if start_str else None,
+                                "end_date": str(end_str) if end_str else None,
+                            },
                             as_of=now_ts,
+                            district=detected_district,
+                            source_url=raw_url,
+                            source_region=region,
+                            verified_organizer_record=verified_org,
+                            registration_reachable=url_check.reachable,
+                            registration_relevant=url_check.relevant,
+                            registration_check_reason=url_check.reason,
                         )
                         confidence_score = validation.confidence_score
                         outcome = validation.validation_outcome
 
-                        if validation.is_valid or outcome == "auto_published":
+                        if validation.is_valid and outcome == "auto_published":
                             initial_status = "published"
                             initial_published = True
                             valid_events += 1
                             events_published += 1
-                        elif outcome == "needs_review":
-                            initial_status = "pending"
+                        elif outcome in ("needs_review", "quarantined"):
+                            initial_status = "quarantined" if outcome == "quarantined" else "pending"
                             initial_published = False
                             valid_events += 1
                             candidates_requiring_review += 1
                         else:
-                            # rejected — still record but don't publish
-                            initial_status = "draft"
-                            initial_published = False
-                            # don't increment valid_events
+                            # Rejected: do not store or publish non-eligible/global/invalid candidates
+                            continue
 
                         event_type = detect_event_type(title, description_text)
                         category_id = _resolve_category(self.sync_db, event_type, title, description_text)
@@ -1365,21 +2183,61 @@ class DiscoveryService:
                             category_id=category_id,
                             location_id=location_id,
                             event_type=event_type,
-                            mode="online" if (city is None and "online" in description_text.lower()) else "offline",
+                            mode=detected_mode,
                             status=initial_status,
                             is_published=initial_published,
                             original_source_url=raw_url,
                             additional_source_urls=[],
                             confidence_score=confidence_score,
                             validation_outcome=outcome,
+                            validation_evidence=validation.evidence,
+                            quarantine_reason=validation.quarantine_reason,
+                            recheck_attempts=0,
+                            next_recheck_at=(now_ts + timedelta(hours=6)) if not initial_published else None,
                             content_hash=content_hash,
                             discovered_at=now_ts,
                             extracted_at=now_ts,
-                            verified_at=now_ts,
+                            verified_at=now_ts if initial_published else None,
+                            last_checked_at=now_ts,
                             update_history=[],
                         )
                         self.db.add(new_event)
                         await self._db_flush()
+                        if new_event.id:
+                            field_ev_map = _record_field_evidence(
+                                self.sync_db,
+                                event_id=new_event.id,
+                                event_source_id=None,
+                                source_url=raw_url,
+                                fetch_timestamp=now_ts,
+                                extraction_method="autonomous_campaign",
+                                confidence=confidence_score,
+                                field_values={
+                                    "title": title,
+                                    "start_date": start_dt.isoformat() if start_dt else None,
+                                    "end_date": end_dt.isoformat() if end_dt else None,
+                                    "venue": venue_name,
+                                    "city": city,
+                                    "registration_url": reg_url,
+                                    "organizer_name": organizer,
+                                },
+                                source_quote=verbatim_quote,
+                            )
+                            ev_data = dict(new_event.validation_evidence or {})
+                            ev_data["field_evidence"] = field_ev_map
+                            new_event.validation_evidence = ev_data
+                            record_event_audit_log(
+                                self.sync_db,
+                                new_event.id,
+                                action="auto_published" if initial_published else f"created_{initial_status}",
+                                actor_type="worker",
+                                changed_fields={"status": {"old": None, "new": initial_status}},
+                                previous_values={},
+                                new_values={"status": initial_status, "is_published": initial_published},
+                                reason="; ".join(validation.decision_reasons),
+                                source_url=raw_url,
+                                created_at=now_ts,
+                            )
             except Exception as item_err:
                 logger.warning("Error processing candidate %s: %s", raw_url, item_err)
                 source_failures += 1

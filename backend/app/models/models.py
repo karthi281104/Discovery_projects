@@ -88,15 +88,23 @@ class Event(Base):
     additional_source_urls: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     confidence_score: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
     validation_outcome: Mapped[str | None] = mapped_column(String(50), default="auto_published", server_default="auto_published", nullable=True)
+    validation_evidence: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    quarantine_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recheck_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    next_recheck_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    last_recheck_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     content_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     update_history: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     extracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
 
     category: Mapped[Category | None] = relationship(back_populates="events")
     location: Mapped[Location | None] = relationship(back_populates="events")
     sources: Mapped[list["EventSource"]] = relationship(back_populates="event", cascade="all, delete-orphan")
+    field_evidence: Mapped[list["EventFieldEvidence"]] = relationship(back_populates="event", cascade="all, delete-orphan")
+    audit_logs: Mapped[list["EventAuditLog"]] = relationship(back_populates="event", cascade="all, delete-orphan")
 
     @property
     def venue_name(self) -> str | None:
@@ -140,12 +148,14 @@ class DiscoverySource(Base):
     extraction_method: Mapped[str | None] = mapped_column(String(40), default="html", server_default="html", nullable=True)
     reliability_score: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0")
     robots_allowed: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", index=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-    runs: Mapped[list["DiscoveryRun"]] = relationship(back_populates="source", cascade="all, delete-orphan")
-    event_sources: Mapped[list["EventSource"]] = relationship(back_populates="source", cascade="all, delete-orphan")
+    runs: Mapped[list["DiscoveryRun"]] = relationship(back_populates="source", passive_deletes=True)
+    event_sources: Mapped[list["EventSource"]] = relationship(back_populates="source", passive_deletes=True)
 
     def __init__(self, **kwargs):
         if "name" not in kwargs or not kwargs["name"]:
@@ -277,6 +287,90 @@ class DiscoveredUrl(Base):
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DomainRateLimit(Base):
+    __tablename__ = "domain_rate_limits"
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    next_allowed_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0.0")
+    crawl_delay: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class VerifiedOrganizer(Base):
+    __tablename__ = "verified_organizers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(220), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(220), index=True, nullable=False)
+    domain: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    category: Mapped[str] = mapped_column(String(80), default="institution", server_default="institution")
+    is_tamil_nadu: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    trust_score: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DistributedLock(Base):
+    __tablename__ = "distributed_locks"
+
+    lock_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EventFieldEvidence(Base):
+    __tablename__ = "event_field_evidence"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), index=True, nullable=False)
+    event_source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("event_sources.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    field_name: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
+    extracted_value: Mapped[str] = mapped_column(Text, nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    source_quote: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fetch_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    extraction_method: Mapped[str] = mapped_column(String(60), default="html", server_default="html")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    event: Mapped[Event] = relationship(back_populates="field_evidence")
+
+
+class EventAuditLog(Base):
+    __tablename__ = "event_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), index=True, nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(40), default="system", server_default="system")
+    actor_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    action: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
+    changed_fields: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    previous_values: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    new_values: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    event: Mapped[Event] = relationship(back_populates="audit_logs")
+
+
+class AdminAuditLog(Base):
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    admin_email: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    action: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
+    target_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    target_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 DiscoveredURL = DiscoveredUrl

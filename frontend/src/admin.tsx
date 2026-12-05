@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { DiscoveryMonitor } from './DiscoveryMonitor'
 import {
   adminLogin,
+  adminLogout,
   autoCategorizeAdminEvents,
   bulkAdminEventAction,
   changeAdminEventStatus,
@@ -39,8 +40,7 @@ export function AdminLogin() {
     setError(null)
     setLoading(true)
     try {
-      const result = await adminLogin(email, password)
-      localStorage.setItem('admin_token', result.access_token)
+      await adminLogin(email, password)
       navigate('/admin/dashboard')
     } catch (reason) {
       setError((reason as Error).message)
@@ -71,14 +71,6 @@ export function AdminLogin() {
       </div>
     </main>
   )
-}
-
-function RedirectToLogin() {
-  const navigate = useNavigate()
-  useEffect(() => {
-    navigate('/admin/login')
-  }, [navigate])
-  return null
 }
 
 export function AdminDashboard() {
@@ -117,13 +109,13 @@ export function AdminDashboard() {
   const [editLocCity, setEditLocCity] = useState('')
   const [editLocDistrict, setEditLocDistrict] = useState('')
 
-  const token = localStorage.getItem('admin_token')
-  if (!token) return <RedirectToLogin />
-
   const loadData = () => {
     setLoading(true)
     Promise.all([
-      getAdminMetrics().then(setMetrics).catch(() => null),
+      getAdminMetrics().then(setMetrics).catch((err: Error) => {
+        if (err.message.includes('(401)')) throw err
+        return null
+      }),
       getAdminEvents({
         page,
         page_size: 20,
@@ -135,7 +127,13 @@ export function AdminDashboard() {
       getAdminCategories().then(setCategories).catch(() => []),
       getAdminLocations().then(setLocations).catch(() => []),
     ])
-      .catch((reason: Error) => setError(reason.message))
+      .catch((reason: Error) => {
+        if (reason.message.includes('(401)')) {
+          navigate('/admin/login')
+          return
+        }
+        setError(reason.message)
+      })
       .finally(() => setLoading(false))
   }
 
@@ -390,8 +388,8 @@ export function AdminDashboard() {
             + Create event
           </Link>{' '}
           <button
-            onClick={() => {
-              localStorage.removeItem('admin_token')
+            onClick={async () => {
+              await adminLogout().catch(() => null)
               navigate('/admin/login')
             }}
           >
@@ -834,11 +832,12 @@ export function AdminEventForm({ eventId: propId }: { eventId?: string | number 
   const [loading, setLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
-  const token = localStorage.getItem('admin_token')
-  if (!token) return <RedirectToLogin />
-
   useEffect(() => {
-    getAdminCategories().then(setCategories).catch(() => [])
+    getAdminCategories()
+      .then(setCategories)
+      .catch((err: Error) => {
+        if (err.message.includes('(401)')) navigate('/admin/login')
+      })
 
     if (eventId) {
       setLoading(true)

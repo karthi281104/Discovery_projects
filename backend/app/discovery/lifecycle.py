@@ -6,7 +6,7 @@ from typing import Any, Optional
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Event
+from app.models import Event, EventAuditLog
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +16,38 @@ DEFAULT_DURATION_HOURS = 4
 # For events that have a timed start (not date-only), apply a minimum visibility
 # window so they don't expire the same day they start.
 DEFAULT_TIMED_EVENT_VISIBILITY_DAYS = 1
+
+
+def record_event_audit_log(
+    db: Session,
+    event_id: int,
+    *,
+    action: str,
+    actor_type: str = "system",
+    actor_id: str | None = None,
+    changed_fields: dict[str, Any] | None = None,
+    previous_values: dict[str, Any] | None = None,
+    new_values: dict[str, Any] | None = None,
+    reason: str | None = None,
+    source_url: str | None = None,
+    created_at: datetime | None = None,
+) -> EventAuditLog:
+    """Create an append-only immutable audit entry for an Event change or lifecycle transition."""
+    entry = EventAuditLog(
+        event_id=event_id,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        action=action,
+        changed_fields=changed_fields or {},
+        previous_values=previous_values or {},
+        new_values=new_values or {},
+        reason=reason,
+        source_url=source_url,
+    )
+    if created_at is not None:
+        entry.created_at = created_at
+    db.add(entry)
+    return entry
 
 
 def is_date_only_timestamp(dt: datetime) -> bool:
@@ -89,8 +121,8 @@ def classify_event_lifecycle(
     elif as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=timezone.utc)
 
-    if event.status == "cancelled":
-        return "cancelled"
+    if event.status in ("cancelled", "stale", "rejected", "quarantined"):
+        return event.status
 
     start = event.start_date or event.starts_at
     if start is None:
@@ -139,6 +171,8 @@ def expire_past_events(
     elif as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=timezone.utc)
 
+    kolkata_now = as_of.astimezone(KOLKATA_TZ)
+
     # Select all published events (exclude cancelled and already expired)
     published_events = db.scalars(
         select(Event).where(
@@ -151,15 +185,39 @@ def expire_past_events(
     for event in published_events:
         lifecycle = classify_event_lifecycle(event, as_of=as_of, default_duration_hours=default_duration_hours)
         if lifecycle in ("past", "expired"):
+            prev_status = event.status
             event.status = "expired"
             event.is_published = False
+            reason = f"Event completed in Asia/Kolkata ({kolkata_now.isoformat()})"
+            history = list(event.update_history or [])
+            history.append({
+                "timestamp": as_of.isoformat(),
+                "field": "status",
+                "old_value": prev_status,
+                "new_value": "expired",
+                "reason": reason,
+            })
+            event.update_history = history[-25:]
+            record_event_audit_log(
+                db,
+                event.id,
+                action="expired",
+                actor_type="worker",
+                changed_fields={"status": {"old": prev_status, "new": "expired"}},
+                previous_values={"status": prev_status, "is_published": True},
+                new_values={"status": "expired", "is_published": False},
+                reason=reason,
+                source_url=event.original_source_url,
+                created_at=as_of,
+            )
             expired_count += 1
             logger.info(
-                "Event #%d '%s' transitioned to expired (start=%s, end=%s, effective_end_passed=True)",
+                "Event #%d '%s' transitioned to expired (start=%s, end=%s, kolkata_now=%s)",
                 event.id,
                 event.title,
                 event.start_date,
                 event.end_date,
+                kolkata_now.isoformat(),
             )
 
     if expired_count > 0:
@@ -442,6 +500,19 @@ def handle_duplicate_event_update(
         }
         history.append(diff_entry)
         existing_event.update_history = history
+
+        record_event_audit_log(
+            db,
+            existing_event.id,
+            action="field_update",
+            actor_type="worker",
+            changed_fields=changes,
+            previous_values={k: v["old"] for k, v in changes.items()},
+            new_values={k: v["new"] for k, v in changes.items()},
+            reason="Verified source update changed event fields",
+            source_url=new_source_url or existing_event.original_source_url,
+            created_at=as_of,
+        )
 
         # Update event record
         if "start_date" in changes:

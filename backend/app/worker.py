@@ -12,11 +12,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import engine
 from app.discovery.fetcher import SafeFetcher
+from app.discovery.locking import acquire_lease, make_lock_owner_id, release_lease
 from app.discovery.service import (
     SourceLockedError,
     expire_past_events,
     is_source_locked,
+    recheck_quarantined_events,
     recover_abandoned_runs,
+    refresh_published_events,
     run_discovery_for_source,
 )
 from app.discovery.search import run_search_campaign
@@ -83,22 +86,54 @@ class DiscoveryWorker:
             except Exception as exc:
                 logger.warning("Error recovering abandoned runs: %s", exc)
 
-            # 2. Expiry task: MUST ALWAYS run regardless of sources
-            try:
-                expired = expire_past_events(db)
-                if expired > 0:
-                    logger.info("Worker expiry sweep marked %d event(s) as expired", expired)
-            except Exception as exc:
-                logger.error("Error executing scheduled event expiry: %s", exc)
+            # 2. Expiry & Lifecycle Maintenance under distributed lease
+            lifecycle_owner = acquire_lease(
+                db,
+                "scheduler:lifecycle_maintenance",
+                owner_id=make_lock_owner_id(),
+                lease_seconds=300,
+                as_of=now,
+            )
+            if lifecycle_owner is not None:
+                try:
+                    expired = expire_past_events(db, as_of=now)
+                    if expired > 0:
+                        logger.info("Worker expiry sweep marked %d event(s) as expired", expired)
+                    if settings.discovery_enabled:
+                        refresh_summary = await refresh_published_events(
+                            db, fetcher=self.fetcher, as_of=now
+                        )
+                        if refresh_summary["checked"] > 0:
+                            logger.info("Published event refresh summary: %s", refresh_summary)
+                except Exception as exc:
+                    logger.error("Error executing scheduled event lifecycle maintenance: %s", exc)
+                finally:
+                    release_lease(db, "scheduler:lifecycle_maintenance", lifecycle_owner)
 
             # If discovery is globally disabled, do not crawl sources
             if not settings.discovery_enabled:
                 logger.debug("Discovery disabled in settings; crawled 0 sources")
                 return 0
 
-            if settings.discovery_search_enabled and (
-                settings.discovery_search_url or settings.searxng_url or settings.searxng_base_url
-            ):
+            # 2b. Autonomous quarantine recheck sweep under distributed lease
+            recheck_owner = acquire_lease(
+                db,
+                "scheduler:quarantine_recheck",
+                owner_id=make_lock_owner_id(),
+                lease_seconds=300,
+                as_of=now,
+            )
+            if recheck_owner is not None:
+                try:
+                    recheck_summary = await recheck_quarantined_events(db, fetcher=self.fetcher, as_of=now)
+                    if recheck_summary["checked"] > 0:
+                        logger.info("Worker quarantine recheck summary: %s", recheck_summary)
+                except Exception as exc:
+                    logger.warning("Error executing quarantined candidate rechecks: %s", exc)
+                finally:
+                    release_lease(db, "scheduler:quarantine_recheck", recheck_owner)
+
+            if settings.discovery_search_enabled and settings.effective_search_url:
                 latest_campaign = db.scalar(
                     select(SearchCampaign)
                     .order_by(SearchCampaign.started_at.desc())
@@ -115,12 +150,15 @@ class DiscoveryWorker:
                 )
                 if campaign_due:
                     logger.info("Starting autonomous search campaign for %s", "Tamil Nadu")
-                    await run_search_campaign(db)
+                    await run_search_campaign(db, fetcher=self.fetcher)
 
-            # 3. Find due sources
+            # 3. Find due non-archived sources
             sources = db.scalars(
                 select(DiscoverySource)
-                .where(DiscoverySource.is_enabled.is_(True))
+                .where(
+                    DiscoverySource.is_enabled.is_(True),
+                    DiscoverySource.is_archived.is_(False),
+                )
                 .order_by(DiscoverySource.id)
             ).all()
 
