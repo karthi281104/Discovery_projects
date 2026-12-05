@@ -167,6 +167,7 @@ def test_production_settings_reject_weak_db_passwords_wildcards_and_localhost_co
         secret_key="x" * 40,
         admin_password="StrongAdminPassword!99",
         database_url="postgresql+psycopg://event_discovery:StrongDbPass99!@db:5432/event_discovery",
+        discovery_search_enabled=False,
     )
     assert prod_no_cors.allowed_origins == []
 
@@ -176,6 +177,7 @@ def test_production_settings_reject_weak_db_passwords_wildcards_and_localhost_co
         admin_password="StrongAdminPassword!99",
         database_url="postgresql+psycopg://event_discovery:StrongDbPass99!@db:5432/event_discovery",
         cors_origins="https://events.tamilnadu.example, https://admin.tamilnadu.example",
+        discovery_search_enabled=False,
     )
     assert prod_valid.allowed_origins == [
         "https://events.tamilnadu.example",

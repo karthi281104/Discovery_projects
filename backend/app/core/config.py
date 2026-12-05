@@ -65,28 +65,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
-        if self.discovery_search_enabled:
-            search_url = self.effective_search_url
-            if not search_url or not (search_url.startswith("http://") or search_url.startswith("https://")):
-                raise ValueError(
-                    "When DISCOVERY_SEARCH_ENABLED=true, DISCOVERY_SEARCH_URL or SEARXNG_URL must be a valid http(s):// URL."
-                )
-            if self.discovery_search_max_queries < 1:
-                raise ValueError("DISCOVERY_SEARCH_MAX_QUERIES must be >= 1.")
-            if self.discovery_search_results_per_query < 1:
-                raise ValueError("DISCOVERY_SEARCH_RESULTS_PER_QUERY must be >= 1.")
-            if self.discovery_search_interval_minutes < 1:
-                raise ValueError("DISCOVERY_SEARCH_INTERVAL_MINUTES must be >= 1.")
-            if not [lang.strip() for lang in self.discovery_search_languages.split(",") if lang.strip()]:
-                raise ValueError("DISCOVERY_SEARCH_LANGUAGES must list at least one language code.")
-            if self.app_env.lower() == "production":
-                parsed_search = urlsplit(search_url)
-                search_host = (parsed_search.hostname or "").lower()
-                if search_host in {"localhost", "127.0.0.1", "::1"}:
-                    raise ValueError(
-                        "In production with DISCOVERY_SEARCH_ENABLED=true, DISCOVERY_SEARCH_URL / SEARXNG_URL must not point to localhost."
-                    )
-
         if self.app_env.lower() == "production":
             unsafe_secrets = {
                 "change-me-in-production",
@@ -123,6 +101,28 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "In production, CORS_ORIGINS cannot contain wildcard '*'."
                 )
+
+        if self.discovery_search_enabled:
+            search_url = self.effective_search_url
+            if not search_url or not (search_url.startswith("http://") or search_url.startswith("https://")):
+                raise ValueError(
+                    "When DISCOVERY_SEARCH_ENABLED=true, DISCOVERY_SEARCH_URL or SEARXNG_URL must be a valid http(s):// URL."
+                )
+            if self.discovery_search_max_queries < 1:
+                raise ValueError("DISCOVERY_SEARCH_MAX_QUERIES must be >= 1.")
+            if self.discovery_search_results_per_query < 1:
+                raise ValueError("DISCOVERY_SEARCH_RESULTS_PER_QUERY must be >= 1.")
+            if self.discovery_search_interval_minutes < 1:
+                raise ValueError("DISCOVERY_SEARCH_INTERVAL_MINUTES must be >= 1.")
+            if not [lang.strip() for lang in self.discovery_search_languages.split(",") if lang.strip()]:
+                raise ValueError("DISCOVERY_SEARCH_LANGUAGES must list at least one language code.")
+            if self.app_env.lower() == "production":
+                parsed_search = urlsplit(search_url)
+                search_host = (parsed_search.hostname or "").lower()
+                if search_host in {"localhost", "127.0.0.1", "::1"}:
+                    raise ValueError(
+                        "In production with DISCOVERY_SEARCH_ENABLED=true, DISCOVERY_SEARCH_URL / SEARXNG_URL must not point to localhost."
+                    )
         return self
 
 

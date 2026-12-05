@@ -226,6 +226,7 @@ def test_production_security_validation():
         secret_key="a" * 32,
         admin_password="SuperSecurePassword123!",
         database_url="postgresql+psycopg://user:pass@localhost:5432/db",
+        discovery_search_enabled=False,
     )
     assert valid_prod.app_env == "production"
 
